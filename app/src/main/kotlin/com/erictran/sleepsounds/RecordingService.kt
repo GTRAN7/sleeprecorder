@@ -142,7 +142,7 @@ class RecordingService : Service() {
             audio?.release()
             runCatching {
                 analyzer?.finish()
-                NightStore.writeMeta(dir, startedAt, System.currentTimeMillis(), samples, gaps)
+                NightStore.writeMeta(dir, startedAt, System.currentTimeMillis(), samples, gaps, stopReason = error)
             }.onFailure { Log.e(TAG, "Could not finalise the night", it) }
             runCatching { classifier?.close() }
             RecorderState.levelDb.value = RecorderState.SILENCE_DB
@@ -244,9 +244,9 @@ class RecordingService : Service() {
         private const val CHANNEL_ID = "recording"
         private const val NOTIFICATION_ID = 1
         private const val WAKE_LOCK_LIMIT_MS = 18 * 60 * 60 * 1000L
-        private const val MIN_FREE_BYTES = 200L * 1024 * 1024
+        private const val MIN_FREE_BYTES = 50L * 1024 * 1024
         private const val MIC_RETRY_MS = 1000L
-        private const val SAVE_EVERY_SAMPLES = AudioConfig.SAMPLE_RATE * 300L
+        private const val SAVE_EVERY_SAMPLES = AudioConfig.SAMPLE_RATE * 60L
         private const val STOP_TIMEOUT_MS = 5000L
         private const val GAP_THRESHOLD_MS = 2000
         private const val LAG_SMOOTHING = 0.01

@@ -63,6 +63,8 @@ data class Night(
     val gaps: List<Gap>,
     val events: List<SoundEvent>,
     val sizeBytes: Long,
+    /** Why recording ended before it was stopped, when known. */
+    val stopReason: String? = null,
 )
 
 /**
@@ -94,12 +96,20 @@ object NightStore {
     fun finalise(part: File): File =
         File(part.parentFile, part.name.removeSuffix(PART)).also { part.renameTo(it) }
 
-    fun writeMeta(dir: File, startedAt: Long, endedAt: Long?, samples: Long, gaps: List<Gap>) {
+    fun writeMeta(
+        dir: File,
+        startedAt: Long,
+        endedAt: Long?,
+        samples: Long,
+        gaps: List<Gap>,
+        stopReason: String? = null,
+    ) {
         val json = JSONObject()
             .put("startedAt", startedAt)
             .put("samples", samples)
             .put("gaps", JSONArray(gaps.map { JSONObject().put("atMs", it.atMs).put("lengthMs", it.lengthMs) }))
         if (endedAt != null) json.put("endedAt", endedAt)
+        if (stopReason != null) json.put("stopReason", stopReason)
         writeAtomically(File(dir, META), json.toString())
     }
 
@@ -136,10 +146,10 @@ object NightStore {
     fun loadAll(context: Context, activeId: String?): List<Night> =
         root(context).listFiles { f -> f.isDirectory && f.name != activeId }
             .orEmpty()
-            .mapNotNull(::load)
+            .mapNotNull { load(context, it) }
             .sortedByDescending { it.startedAt }
 
-    private fun load(dir: File): Night? {
+    private fun load(context: Context, dir: File): Night? {
         dir.listFiles { f -> f.name.endsWith(PART) }?.forEach { it.delete() }
         var meta = runCatching { JSONObject(File(dir, META).readText()) }.getOrNull()
         if (meta == null) {
@@ -152,6 +162,14 @@ object NightStore {
         }
         val startedAt = meta.optLong("startedAt", startTimeFromId(dir.name) ?: dir.lastModified())
         val endedAt = if (meta.has("endedAt")) meta.getLong("endedAt") else null
+        if (endedAt == null && !meta.has("stopReason")) {
+            // Ask Android why the recording process ended, and keep the answer: it only
+            // remembers the last few exits.
+            ExitReasons.explain(context, startedAt)?.let {
+                meta.put("stopReason", it)
+                writeAtomically(File(dir, META), meta.toString())
+            }
+        }
         val durationMs = AudioConfig.samplesToMs(meta.optLong("samples"))
         val gapsJson = meta.optJSONArray("gaps") ?: JSONArray()
         val eventsFile = File(dir, EVENTS)
@@ -167,6 +185,7 @@ object NightStore {
             },
             events = if (eventsFile.exists()) readEvents(dir, eventsFile) else legacyEvents(dir, startedAt, durationMs),
             sizeBytes = dir.listFiles().orEmpty().sumOf { it.length() },
+            stopReason = meta.optString("stopReason").ifEmpty { null },
         )
     }
 

@@ -71,7 +71,9 @@ fun NightCard(night: Night, onClick: () -> Unit) {
 @Composable
 private fun NightWarnings(night: Night) {
     if (night.endedAt == null) {
-        Text("Cut off: the phone stopped the recording early.", color = MaterialTheme.colorScheme.error)
+        Text("Cut off: ${night.stopReason ?: "the phone stopped the recording early."}", color = MaterialTheme.colorScheme.error)
+    } else if (night.stopReason != null) {
+        Text(night.stopReason, color = MaterialTheme.colorScheme.error)
     }
     if (night.gaps.isNotEmpty()) {
         Text(
