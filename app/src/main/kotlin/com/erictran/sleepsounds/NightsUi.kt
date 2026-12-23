@@ -1,5 +1,8 @@
 package com.erictran.sleepsounds
 
+import android.content.ClipData
+import android.content.Context
+import android.content.Intent
 import android.text.format.Formatter
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -25,11 +28,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -49,6 +55,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
 
 @Composable
 fun NightCard(night: Night, onClick: () -> Unit) {
@@ -81,7 +88,22 @@ private fun NightWarnings(night: Night) {
             color = Amber,
         )
     }
+    if (night.blockedMs > 0) {
+        Text("Microphone in use by something else for ${formatDuration(night.blockedMs)}", color = Amber)
+    }
 }
+
+/** What can be done with a clip. */
+class ClipActions(
+    val onTogglePlay: (SoundEvent, Boolean) -> Unit,
+    val onFavorite: (SoundEvent, Boolean) -> Unit,
+    val onReject: (SoundEvent, Boolean) -> Unit,
+    val onDelete: (SoundEvent) -> Unit,
+)
+
+private const val FILTER_ALL = "all"
+private const val FILTER_FAVORITES = "favorites"
+private const val FILTER_REJECTED = "rejected"
 
 /** Everything caught during one night, in order, with a strip showing when it happened. */
 @Composable
@@ -90,23 +112,30 @@ fun NightScreen(
     playback: ClipPlayer.State,
     canPlay: Boolean,
     onBack: () -> Unit,
-    onTogglePlay: (SoundEvent, Boolean) -> Unit,
-    onDeleteEvent: (SoundEvent) -> Unit,
+    actions: ClipActions,
+    onNotes: (Set<String>, String) -> Unit,
     onDeleteNight: () -> Unit,
 ) {
     val context = LocalContext.current
-    var filter by rememberSaveable { mutableStateOf<SoundType?>(null) }
+    var filter by rememberSaveable { mutableStateOf(FILTER_ALL) }
     var deletingNight by remember { mutableStateOf(false) }
-    var deletingEvent by remember { mutableStateOf<SoundEvent?>(null) }
     val events = night.events.sortedBy { it.startedAt }
-    val types = SoundType.entries.filter { type -> events.any { it.type == type } }
-    val shown = events.filter { filter == null || it.type == filter }
+    val heard = events.filterNot { it.rejected }
+    val filters = buildList {
+        add(Triple(FILTER_ALL, "All", heard))
+        add(Triple(FILTER_FAVORITES, "Favorites", heard.filter { it.favorite }))
+        SoundType.entries.forEach { type -> add(Triple(type.name, type.label, heard.filter { it.type == type })) }
+        add(Triple(FILTER_REJECTED, "Not real", events.filter { it.rejected }))
+    }.filter { it.first == FILTER_ALL || it.third.isNotEmpty() }
+    // The last clip of a kind may just have been deleted.
+    val (activeFilter, _, shown) = filters.firstOrNull { it.first == filter } ?: filters.first()
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             Row(
-                Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 4.dp, vertical = 4.dp),
+                Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background).statusBarsPadding()
+                    .padding(horizontal = 4.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 IconButton(onClick = onBack) { Icon(painterResource(R.drawable.ic_back), contentDescription = "Back") }
@@ -148,30 +177,30 @@ fun NightScreen(
                     }
                 }
             }
-            if (events.any { it.type != SoundType.RECORDING }) {
+            if (heard.any { it.type in TIMELINE_TYPES }) {
                 item { Timeline(night) }
             }
-            if (types.size > 1) {
+            item { NotesCard(night, onNotes) }
+            if (filters.size > 2) {
                 item {
                     Row(
                         Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        FilterChip(selected = filter == null, onClick = { filter = null }, label = { Text("All ${events.size}") })
-                        types.forEach { type ->
+                        filters.forEach { (id, label, matching) ->
                             FilterChip(
-                                selected = filter == type,
-                                onClick = { filter = type },
-                                label = { Text("${type.label} ${events.count { it.type == type }}") },
+                                selected = activeFilter == id,
+                                onClick = { filter = id },
+                                label = { Text("$label ${matching.size}") },
                             )
                         }
                     }
                 }
             }
-            if (events.isEmpty()) {
+            if (shown.isEmpty()) {
                 item {
                     Text(
-                        "No talking, laughing or snoring was detected this night.",
+                        "Nothing was detected this night.",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(4.dp),
                     )
@@ -182,9 +211,7 @@ fun NightScreen(
                     event = event,
                     playback = playback.takeIf { it.clip == event.clip },
                     canPlay = canPlay,
-                    onTogglePlay = { onTogglePlay(event, false) },
-                    onPlayFromStart = { onTogglePlay(event, true) },
-                    onDelete = { deletingEvent = event },
+                    actions = actions,
                 )
             }
         }
@@ -198,14 +225,56 @@ fun NightScreen(
             onDismiss = { deletingNight = false },
         )
     }
-    deletingEvent?.let { event ->
-        ConfirmDelete(
-            title = "Delete this clip?",
-            text = "${event.type.label} at ${formatTimeOfDay(event.startedAt)} will be removed from this phone.",
-            onConfirm = { onDeleteEvent(event) },
-            onDismiss = { deletingEvent = null },
-        )
+}
+
+private val NOTE_TAGS = listOf("Alcohol", "Late caffeine", "Cold or stuffy nose", "Slept on back", "Slept on side", "Stressed", "Exercised")
+
+/** Things about the night that may explain what was heard; Trends compares nights by them. */
+@Composable
+private fun NotesCard(night: Night, onNotes: (Set<String>, String) -> Unit) {
+    var tags by remember(night.id) { mutableStateOf(night.tags) }
+    var saved by remember(night.id) { mutableStateOf(night.note) }
+    var note by rememberSaveable(night.id) { mutableStateOf(night.note) }
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("About this night", style = MaterialTheme.typography.titleMedium)
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                (NOTE_TAGS + (tags - NOTE_TAGS.toSet())).forEach { tag ->
+                    FilterChip(
+                        selected = tag in tags,
+                        onClick = {
+                            tags = if (tag in tags) tags - tag else tags + tag
+                            onNotes(tags, saved)
+                        },
+                        label = { Text(tag) },
+                    )
+                }
+            }
+            OutlinedTextField(
+                value = note,
+                onValueChange = { note = it },
+                placeholder = { Text("Add a note") },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            if (note != saved) {
+                TextButton(onClick = {
+                    saved = note
+                    onNotes(tags, note)
+                }) { Text("Save note") }
+            }
+        }
     }
+}
+
+private fun shareClip(context: Context, event: SoundEvent) {
+    val name = "${event.type.label} ${formatStart(event.startedAt).replace(':', '.')}.m4a"
+    val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", event.clip, name)
+    val send = Intent(Intent.ACTION_SEND)
+        .setType("audio/mp4")
+        .putExtra(Intent.EXTRA_STREAM, uri)
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    send.clipData = ClipData.newRawUri(name, uri)
+    context.startActivity(Intent.createChooser(send, null))
 }
 
 @Composable
@@ -224,10 +293,12 @@ private fun ConfirmDelete(title: String, text: String, onConfirm: () -> Unit, on
     )
 }
 
+private val TIMELINE_TYPES = listOf(SoundType.TALKING, SoundType.LAUGHING, SoundType.SNORING, SoundType.COUGHING)
+
 /** The night from start to end, one lane per kind of sound, with a mark wherever one was heard. */
 @Composable
 private fun Timeline(night: Night) {
-    val lanes = listOf(SoundType.TALKING, SoundType.LAUGHING, SoundType.SNORING, SoundType.COUGHING)
+    val lanes = TIMELINE_TYPES
     val spanMs = (night.endTime() - night.startedAt).coerceAtLeast(1)
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -238,9 +309,10 @@ private fun Timeline(night: Night) {
                 lanes.forEachIndexed { i, type ->
                     val top = i * (laneHeight + gap)
                     drawRoundRect(Raised, Offset(0f, top), Size(size.width, laneHeight), radius)
-                    night.events.filter { it.type == type }.forEach { event ->
-                        val x = (event.startedAt - night.startedAt).toFloat() / spanMs * size.width
-                        val width = (event.durationMs.toFloat() / spanMs * size.width).coerceAtLeast(MIN_MARK_DP.dp.toPx())
+                    night.heard.filter { it.type == type }.flatMap { it.parts }.forEach { part ->
+                        val x = (part.startedAt - night.startedAt).toFloat() / spanMs * size.width
+                        val width = (part.durationMs.toFloat() / spanMs * size.width)
+                            .coerceAtLeast(MIN_MARK_DP.dp.toPx()).coerceAtMost(size.width)
                         drawRoundRect(
                             type.color(),
                             Offset(x.coerceIn(0f, size.width - width), top),
@@ -279,21 +351,22 @@ private fun Timeline(night: Night) {
 }
 
 @Composable
-private fun EventRow(
+fun EventRow(
     event: SoundEvent,
     playback: ClipPlayer.State?,
     canPlay: Boolean,
-    onTogglePlay: () -> Unit,
-    onPlayFromStart: () -> Unit,
-    onDelete: () -> Unit,
+    actions: ClipActions,
 ) {
+    val context = LocalContext.current
+    var menuOpen by remember { mutableStateOf(false) }
+    var deleting by remember { mutableStateOf(false) }
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
         Column {
             Row(
                 Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                IconButton(onClick = onTogglePlay, enabled = canPlay) {
+                IconButton(onClick = { actions.onTogglePlay(event, false) }, enabled = canPlay) {
                     if (playback?.playing == true) {
                         Icon(painterResource(R.drawable.ic_pause), contentDescription = "Pause")
                     } else {
@@ -318,17 +391,40 @@ private fun EventRow(
                             style = MaterialTheme.typography.labelLarge,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(4.dp))
-                                .clickable(enabled = canPlay, onClick = onPlayFromStart)
+                                .clickable(enabled = canPlay, onClick = { actions.onTogglePlay(event, true) })
                                 .padding(vertical = 6.dp),
                         )
                     }
                 }
-                IconButton(onClick = onDelete) {
+                IconButton(onClick = { actions.onFavorite(event, !event.favorite) }) {
                     Icon(
-                        painterResource(R.drawable.ic_delete),
-                        contentDescription = "Delete clip",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        painterResource(if (event.favorite) R.drawable.ic_star else R.drawable.ic_star_outline),
+                        contentDescription = if (event.favorite) "Remove from favorites" else "Add to favorites",
+                        tint = if (event.favorite) Amber else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                }
+                Box {
+                    IconButton(onClick = { menuOpen = true }) {
+                        Icon(
+                            painterResource(R.drawable.ic_more),
+                            contentDescription = "More",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                        DropdownMenuItem(text = { Text("Share") }, onClick = {
+                            menuOpen = false
+                            shareClip(context, event)
+                        })
+                        DropdownMenuItem(text = { Text(if (event.rejected) "This is a real sound" else "Not a real sound") }, onClick = {
+                            menuOpen = false
+                            actions.onReject(event, !event.rejected)
+                        })
+                        DropdownMenuItem(text = { Text("Delete", color = MaterialTheme.colorScheme.error) }, onClick = {
+                            menuOpen = false
+                            deleting = true
+                        })
+                    }
                 }
             }
             if (playback != null) {
@@ -342,12 +438,23 @@ private fun EventRow(
             }
         }
     }
+
+    if (deleting) {
+        ConfirmDelete(
+            title = "Delete this clip?",
+            text = "${event.type.label} at ${formatTimeOfDay(event.startedAt)} will be removed from this phone.",
+            onConfirm = { actions.onDelete(event) },
+            onDismiss = { deleting = false },
+        )
+    }
 }
 
 private fun SoundEvent.detail(): String = when (type) {
+    SoundType.UNKNOWN -> "Its details were lost"
     SoundType.COUGHING -> "${formatDuration(durationMs)}, about ${countOf(count, "cough")}"
     SoundType.SNORING ->
-        "${formatDuration(durationMs)}, about ${countOf(count, "snore")} · ${formatDuration(clipMs)} sample"
+        "${formatDuration(durationMs)} until ${formatTimeOfDay(endedAt)}, about ${countOf(count, "snore")} · " +
+            "${formatDuration(clipMs)} sample"
     else -> formatDuration(durationMs)
 }
 

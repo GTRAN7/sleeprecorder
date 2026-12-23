@@ -19,6 +19,9 @@ import java.nio.ByteOrder
  * the repository: one is built from recordings that cannot be redistributed and the other is
  * from a private bedroom. Each test is skipped when its file is missing.
  *
+ * Install both APKs with `adb install -r` and start the tests with `adb shell am instrument`.
+ * Gradle's `connectedAndroidTest` can uninstall the app afterwards, and all recordings with it.
+ *
  * Pass `-e keep true` to leave the results in the app's storage so they show up in the UI.
  */
 @RunWith(AndroidJUnit4::class)
@@ -37,7 +40,8 @@ class SoundAnalyzerTest {
 
         val snoring = events.filter { it.type == SoundType.SNORING }
         assertEquals("the two snoring bouts are under two minutes apart, so they are one episode", 1, snoring.size)
-        assertTrue("episode spans both bouts", snoring[0].durationMs in 130_000..160_000)
+        assertTrue("episode spans both bouts", snoring[0].endedAt - snoring[0].startedAt in 130_000..160_000)
+        assertTrue("the minute between them is not snoring", snoring[0].durationMs in 65_000..95_000)
         assertTrue("sample is at most 30 s", snoring[0].clipMs in 5_000..30_000)
 
         val voices = events.filter { it.type != SoundType.SNORING }
@@ -45,9 +49,9 @@ class SoundAnalyzerTest {
         assertEquals(SoundType.TALKING, voices.first().type)
         assertEquals(SoundType.TALKING, voices.last().type)
         assertTrue("first clip keeps everything before it, from the start of the night", voices[0].leadInMs in 12_000..17_000)
-        assertTrue("second clip reaches back to the end of the first", voices[1].leadInMs in 20_000..30_000)
+        assertTrue("second clip reaches back to the end of the first", voices[1].leadInMs in 15_000..30_000)
         assertTrue("last clip keeps the full 30 s before", voices[2].leadInMs in 26_000..28_000)
-        voices.forEach { assertTrue("clip holds lead-in plus the sound", it.clipMs == it.leadInMs + it.durationMs) }
+        voices.forEach { assertTrue("clip holds lead-in, the sound and a tail", it.clipMs - it.leadInMs - it.durationMs in 0..9_000) }
         events.forEach { assertTrue("${it.clip} has audio", it.clip.length() > 1000) }
     }
 
@@ -76,17 +80,46 @@ class SoundAnalyzerTest {
         events.forEach { assertTrue("counted at least one cough", it.count >= 1) }
     }
 
-    private fun analyse(asset: String): List<SoundEvent> {
+    /** The app is killed at 170 s, in the middle of the snoring of `night.wav`. */
+    @Test
+    fun snoringSoFarSurvivesTheAppBeingKilled() {
+        val pcm = readWav("night.wav")
+        val root = File(context.cacheDir, "killed-test").apply { deleteRecursively() }
+        val startedAt = System.currentTimeMillis()
+        val dir = NightStore.create(root, startedAt)
+        YamnetClassifier(context).use { classifier ->
+            val analyzer = SoundAnalyzer(dir, startedAt, classifier)
+            val chunk = ShortArray(AudioConfig.SAMPLE_RATE / 10)
+            for (i in 0 until 1_700) {
+                System.arraycopy(pcm, i * chunk.size, chunk, 0, chunk.size)
+                analyzer.process(chunk, chunk.size)
+                if (i % 600 == 599) analyzer.checkpoint()
+            }
+        }
+        NightStore.writeMeta(dir, startedAt, null, 170L * AudioConfig.SAMPLE_RATE, emptyList())
+
+        val night = NightStore.loadAll(root, null) { null }.single()
+        val snoring = night.events.single { it.type == SoundType.SNORING }
+        assertTrue("what was heard up to the last checkpoint", snoring.durationMs in 15_000..32_000)
+        assertTrue("with a sample to play", snoring.clip.length() > 1000)
+        root.deleteRecursively()
+    }
+
+    private fun readWav(asset: String): ShortArray {
         val assets = instrumentation.context.assets
         assumeTrue("$asset is not bundled", assets.list("").orEmpty().contains(asset))
-
         val bytes = assets.open(asset).use { it.readBytes() }
         val pcm = ShortArray((bytes.size - WAV_HEADER_BYTES) / 2)
         ByteBuffer.wrap(bytes, WAV_HEADER_BYTES, pcm.size * 2).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(pcm)
+        return pcm
+    }
+
+    private fun analyse(asset: String): List<SoundEvent> {
+        val pcm = readWav(asset)
         val durationMs = AudioConfig.samplesToMs(pcm.size.toLong())
 
         val startedAt = System.currentTimeMillis() - durationMs
-        val dir = if (keep) NightStore.create(context, startedAt) else File(context.cacheDir, "analyzer-test").apply {
+        val dir = if (keep) NightStore.create(NightStore.root(context), startedAt) else File(context.cacheDir, "analyzer-test").apply {
             deleteRecursively()
             mkdirs()
         }

@@ -11,9 +11,19 @@ android {
         applicationId = "com.erictran.sleepsounds"
         minSdk = 29
         targetSdk = 36
-        versionCode = 7
-        versionName = "0.7"
+        versionCode = 8
+        versionName = "0.8"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        ndk {
+            // Phones only; the x86 builds of TensorFlow Lite are for emulators on Intel computers.
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
+    }
+
+    testOptions {
+        // Lets code that logs run in the unit tests on the computer.
+        unitTests.isReturnDefaultValues = true
     }
 
     androidResources {
@@ -40,6 +50,10 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.0")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.11.0")
     implementation("org.tensorflow:tensorflow-lite:2.17.0")
+
+    testImplementation("junit:junit:4.13.2")
+    // Android's own JSON classes are empty stubs in unit tests.
+    testImplementation("org.json:json:20250517")
 
     androidTestImplementation("androidx.test:runner:1.7.0")
     androidTestImplementation("androidx.test.ext:junit:1.3.0")

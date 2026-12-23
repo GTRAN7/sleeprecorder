@@ -63,7 +63,9 @@ fun countOf(n: Int, noun: String) = if (n == 1) "1 $noun" else "$n ${noun}s"
 fun Night.endTime(): Long = endedAt ?: (startedAt + durationMs + gaps.sumOf { it.lengthMs })
 
 /** One line saying what was caught, such as "Talking 3 · Snoring 2 (1 h 4 min)". */
-fun Night.summary(): String {
+fun Night.summary(): String = eventCounts(heard)
+
+fun eventCounts(events: List<SoundEvent>): String {
     val parts = SoundType.entries.mapNotNull { type ->
         val ofType = events.filter { it.type == type }
         when {

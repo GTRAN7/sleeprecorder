@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Card
@@ -37,8 +38,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import java.time.Instant
-import java.time.ZoneId
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 
@@ -48,11 +48,10 @@ private const val MAX_NIGHTS = 14
 /** How often each kind of sound happens, night to night and through the night. */
 @Composable
 fun TrendsScreen(nights: List<Night>) {
-    // Nights from version 0.1 kept full audio and were never analysed, so they say nothing here.
-    val analysed = nights.filter { night -> night.events.none { it.type == SoundType.RECORDING } }
+    val analysed = nights.filter { it.countsForTrends() }
     if (analysed.isEmpty()) {
         Text(
-            "Trends appear after your first night with detection.",
+            "Trends appear after your first night of at least 3 hours.",
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(4.dp),
         )
@@ -97,11 +96,12 @@ fun TrendsScreen(nights: List<Night>) {
             )
         }
 
-        val hours = hourRange(recent)
-        val perHour = hours.map { hour -> recent.sumOf { it.amountInHour(type, hour).toDouble() }.toFloat() }
+        val hours = hoursCovered(recent)
+        val byHour = recent.map { it.amountByHour(type) }
+        val perHour = hours.map { hour -> byHour.sumOf { it[hour].toDouble() }.toFloat() }
         ChartCard(
             title = "Time of night",
-            subtitle = "When it starts, across the same nights",
+            subtitle = "When it happens, across the same nights",
         ) {
             BarChart(
                 values = perHour,
@@ -114,6 +114,32 @@ fun TrendsScreen(nights: List<Night>) {
                 },
                 initiallySelected = perHour.indices.maxBy { perHour[it] },
                 formatValue = { type.formatAmount(it, short = true) },
+            )
+        }
+
+        val comparisons = compareTags(analysed, type)
+        if (comparisons.isNotEmpty()) {
+            ChartCard(title = "What makes a difference", subtitle = "Average per night, by the tags you gave your nights") {
+                comparisons.forEach {
+                    Column {
+                        Text(it.tag, style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "With: ${type.formatAmount(it.with, short = true)} (${countOf(it.withNights, "night")}) · " +
+                                "Without: ${type.formatAmount(it.without, short = true)} (${countOf(it.withoutNights, "night")})",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        }
+
+        val leftOut = nights.count { it.durationMs < MIN_TREND_NIGHT_MS }
+        if (leftOut > 0) {
+            Text(
+                "${countOf(leftOut, "recording")} shorter than 3 hours ${if (leftOut == 1) "is" else "are"} left out.",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 4.dp),
             )
         }
     }
@@ -203,12 +229,14 @@ private fun BarChart(
         Row(Modifier.fillMaxWidth()) {
             labels.forEachIndexed { i, label ->
                 Text(
-                    if (i % labelEvery == 0 || i == selected) label else "",
+                    if (i == selected || (i % labelEvery == 0 && (labelEvery == 1 || abs(i - selected) > 1))) label else "",
                     style = MaterialTheme.typography.labelSmall,
                     color = if (i == selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
                     maxLines = 1,
-                    modifier = Modifier.weight(1f),
+                    softWrap = false,
+                    // Labels are skipped when crowded, so one may reach into its neighbours' space.
+                    modifier = Modifier.weight(1f).wrapContentWidth(unbounded = true),
                 )
             }
         }
@@ -225,49 +253,19 @@ private const val BAR_FILL = 0.62f
 private const val UNSELECTED_ALPHA = 0.5f
 private const val MAX_X_LABELS = 8
 
-/** Snoring is measured in minutes; everything else in events. */
-private fun Night.amountOf(type: SoundType): Float =
-    events.filter { it.type == type }.let { matching ->
-        if (type == SoundType.SNORING) matching.sumOf { it.durationMs } / 60_000f else matching.size.toFloat()
-    }
-
-private fun Night.amountInHour(type: SoundType, hour: Int): Float =
-    events.filter { it.type == type && hourOf(it.startedAt) == hour }.let { matching ->
-        if (type == SoundType.SNORING) matching.sumOf { it.durationMs } / 60_000f else matching.size.toFloat()
-    }
-
-private fun hourOf(epochMs: Long) = Instant.ofEpochMilli(epochMs).atZone(ZoneId.systemDefault()).hour
-
-/** Clock hours spanned by the nights, from the earliest start to the latest end, across midnight. */
-private fun hourRange(nights: List<Night>): List<Int> {
-    // Count hours from 6 PM so that a night runs forwards through midnight.
-    fun fromEvening(hour: Int) = (hour - EVENING_HOUR + 24) % 24
-    val first = nights.minOf { fromEvening(hourOf(it.startedAt)) }
-    val last = nights.maxOf { fromEvening(hourOf(it.endTime())) }.coerceAtLeast(first)
-    return (first..last).map { (it + EVENING_HOUR) % 24 }
-}
-
-private const val EVENING_HOUR = 18
-
 private fun SoundType.unitLabel() = when (this) {
     SoundType.SNORING -> "Minutes of snoring"
-    SoundType.TALKING -> "Talking clips"
-    SoundType.LAUGHING -> "Laughing clips"
-    SoundType.COUGHING -> "Coughing clips"
-    SoundType.RECORDING -> "Recordings"
+    SoundType.TALKING -> "Times talking"
+    SoundType.LAUGHING -> "Times laughing"
+    SoundType.COUGHING -> "Coughing fits"
+    SoundType.RECORDING, SoundType.UNKNOWN -> "Recordings"
 }
 
 private fun SoundType.formatAmount(amount: Float, short: Boolean = false): String {
     if (this == SoundType.SNORING) return formatDuration((amount * 60_000).roundToInt().toLong())
     val shown = formatScale(amount)
     if (short) return shown
-    val noun = when (this) {
-        SoundType.TALKING -> "talking clip"
-        SoundType.LAUGHING -> "laugh"
-        SoundType.COUGHING -> "coughing clip"
-        else -> "clip"
-    }
-    return if (amount == 1f) "1 $noun" else "$shown ${noun}s"
+    return if (amount == 1f) "once" else "$shown times"
 }
 
 private fun formatScale(value: Float): String =

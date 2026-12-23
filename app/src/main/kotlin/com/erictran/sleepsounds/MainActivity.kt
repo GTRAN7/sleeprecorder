@@ -33,6 +33,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -108,13 +109,14 @@ fun SoundType.color(): Color = when (this) {
     SoundType.LAUGHING -> Color(0xFFD95926)
     SoundType.SNORING -> Color(0xFF199E70)
     SoundType.COUGHING -> Color(0xFFC98500)
-    SoundType.RECORDING -> Color(0xFF8A93A6)
+    SoundType.RECORDING, SoundType.UNKNOWN -> Color(0xFF8A93A6)
 }
 
 private enum class Tab(val label: String, val icon: Int) {
     RECORD("Record", R.drawable.ic_mic),
     NIGHTS("Nights", R.drawable.ic_moon),
     TRENDS("Trends", R.drawable.ic_chart),
+    SETTINGS("Settings", R.drawable.ic_settings),
 }
 
 @Composable
@@ -148,8 +150,8 @@ private fun App(vm: MainViewModel = viewModel()) {
             playback = playback,
             canPlay = !status.recording,
             onBack = close,
-            onTogglePlay = vm.player::toggle,
-            onDeleteEvent = { vm.delete(openNight, it) },
+            actions = vm.actionsFor(openNight),
+            onNotes = { tags, note -> vm.setNotes(openNight, tags, note) },
             onDeleteNight = {
                 openNightId = null
                 vm.delete(openNight)
@@ -174,6 +176,8 @@ private fun App(vm: MainViewModel = viewModel()) {
         },
     ) { insets ->
         LazyColumn(
+            // Each tab scrolls on its own.
+            state = rememberSaveable(tab, saver = LazyListState.Saver) { LazyListState() },
             // Clip below the status bar so scrolled content does not run under its icons.
             modifier = Modifier.fillMaxSize().padding(top = insets.calculateTopPadding()),
             contentPadding = PaddingValues(
@@ -202,12 +206,26 @@ private fun App(vm: MainViewModel = viewModel()) {
                         )
                     }
                     item { BatteryCard() }
+                    item { SleepSavingCard() }
                     nights.firstOrNull()?.let { latest ->
                         item { SectionTitle("Latest night") }
                         item { NightCard(latest, onClick = { openNightId = latest.id }) }
+                        val highlights = latest.highlights()
+                        if (highlights.isNotEmpty() && !status.recording) {
+                            item { SectionTitle("Worth a listen") }
+                            items(highlights, key = { it.clip.path }) { event ->
+                                EventRow(
+                                    event = event,
+                                    playback = playback.takeIf { it.clip == event.clip },
+                                    canPlay = true,
+                                    actions = vm.actionsFor(latest),
+                                )
+                            }
+                        }
                     }
                 }
                 Tab.TRENDS -> item { TrendsScreen(nights) }
+                Tab.SETTINGS -> item { SettingsScreen(vm, nights) }
                 Tab.NIGHTS -> {
                     item { SectionTitle(if (nights.isEmpty()) "Nights" else countOf(nights.size, "night")) }
                     if (nights.isEmpty()) {
@@ -228,6 +246,13 @@ private fun App(vm: MainViewModel = viewModel()) {
         }
     }
 }
+
+private fun MainViewModel.actionsFor(night: Night) = ClipActions(
+    onTogglePlay = player::toggle,
+    onFavorite = { event, favorite -> setFavorite(night, event, favorite) },
+    onReject = { event, rejected -> setRejected(night, event, rejected) },
+    onDelete = { delete(night, it) },
+)
 
 @Composable
 fun SectionTitle(text: String) {
@@ -265,10 +290,16 @@ private fun RecorderPanel(
                     style = MaterialTheme.typography.displayMedium.merge(TextStyle(fontFeatureSettings = "tnum")),
                 )
                 LevelMeter()
+                val waitMs = status.detectsFromElapsed - status.startedAtElapsed - elapsedMs
                 Text(
-                    if (status.gaps == 0) "Listening. You can lock the phone."
-                    else "Listening. ${countOf(status.gaps, "gap")} so far.",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    when {
+                        status.micBlocked -> "Not hearing anything: a call or another app is using the microphone."
+                        waitMs > 0 -> "Detection starts in ${formatClock(waitMs)}. You can lock the phone."
+                        status.gaps == 0 -> "Listening. You can lock the phone."
+                        else -> "Listening. ${countOf(status.gaps, "gap")} so far."
+                    },
+                    color = if (status.micBlocked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
                 )
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                     LiveCount(SoundType.TALKING, status.talking)
@@ -350,6 +381,48 @@ private fun BatteryCard() {
                 Text("Allow")
             }
         }
+    }
+}
+
+/** TCL phones close apps at night by themselves. The app works around it; this removes the cause. */
+@Composable
+private fun SleepSavingCard() {
+    val context = LocalContext.current
+    val settings = remember { AppSettings(context) }
+    var show by remember { mutableStateOf(false) }
+    LifecycleResumeEffect(Unit) {
+        show = Phone.sleepSavingModeOn(context) && !settings.sleepSavingHintHidden
+        onPauseOrDispose {}
+    }
+    if (!show) return
+
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Turn off Sleep saving mode", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "This phone closes apps at night when it is not charging. Sleep Sounds works around " +
+                    "that, but switching the mode off, or charging overnight, is the safest.",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { openSleepSavingSettings(context) }, colors = ButtonDefaults.filledTonalButtonColors()) {
+                    Text("Open settings")
+                }
+                TextButton(onClick = {
+                    settings.sleepSavingHintHidden = true
+                    show = false
+                }) { Text("Dismiss") }
+            }
+        }
+    }
+}
+
+private fun openSleepSavingSettings(context: Context) {
+    try {
+        context.startActivity(Intent(Phone.ACTION_TCL_SLEEP_SETTINGS))
+    } catch (e: RuntimeException) {
+        // Not there, or not open to other apps, on this model.
+        context.startActivity(Intent(Settings.ACTION_SETTINGS))
     }
 }
 

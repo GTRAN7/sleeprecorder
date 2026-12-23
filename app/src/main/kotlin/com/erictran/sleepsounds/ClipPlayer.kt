@@ -1,15 +1,25 @@
 package com.erictran.sleepsounds
 
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.audiofx.LoudnessEnhancer
 import android.util.Log
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.io.File
 import java.io.IOException
 
-/** Plays one clip at a time. Main thread only. */
-class ClipPlayer {
+/**
+ * Plays one clip at a time. Other apps' audio pauses meanwhile, and playback pauses when the
+ * headphones are pulled out. Main thread only.
+ */
+class ClipPlayer(private val context: Context) {
     data class State(val clip: File? = null, val playing: Boolean = false, val positionMs: Long = 0)
 
     val state = MutableStateFlow(State())
@@ -18,6 +28,25 @@ class ClipPlayer {
     private var enhancer: LoudnessEnhancer? = null
     private var clip: File? = null
 
+    private val audioManager = context.getSystemService(AudioManager::class.java)
+    private val attributes = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_MEDIA)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+        .build()
+    private val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+        .setAudioAttributes(attributes)
+        .setOnAudioFocusChangeListener { if (it < 0) pause() }
+        .build()
+    private val unplugged = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) = pause()
+    }
+
+    init {
+        ContextCompat.registerReceiver(
+            context, unplugged, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY), ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+    }
+
     /**
      * Starts [event]'s clip where the sound was detected, or pauses and resumes it if it is the
      * one already loaded. [fromStart] plays the audio saved from before the detection too.
@@ -25,19 +54,13 @@ class ClipPlayer {
     fun toggle(event: SoundEvent, fromStart: Boolean = false) {
         val current = player
         if (current != null && clip == event.clip && !fromStart) {
-            if (current.isPlaying) current.pause() else current.start()
-            publish()
+            if (current.isPlaying) pause() else play(current)
             return
         }
         stop()
         val next = MediaPlayer()
         try {
-            next.setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build(),
-            )
+            next.setAudioAttributes(attributes)
             next.setDataSource(event.clip.path)
             next.prepare()
         } catch (e: IOException) {
@@ -48,9 +71,25 @@ class ClipPlayer {
         boost(next, event)
         if (!fromStart) next.seekTo(event.leadInMs.coerceIn(0, next.duration.toLong()).toInt())
         next.setOnCompletionListener { stop() }
-        next.start()
+        next.setOnErrorListener { _, what, extra ->
+            Log.w(TAG, "Playback failed ($what, $extra)")
+            stop()
+            true
+        }
         player = next
         clip = event.clip
+        play(next)
+    }
+
+    private fun play(target: MediaPlayer) {
+        // Refused during a phone call, for example.
+        if (audioManager.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) target.start()
+        publish()
+    }
+
+    fun pause() {
+        player?.takeIf { it.isPlaying }?.pause()
+        audioManager.abandonAudioFocusRequest(focus)
         publish()
     }
 
@@ -78,7 +117,14 @@ class ClipPlayer {
         player?.release()
         player = null
         clip = null
+        audioManager.abandonAudioFocusRequest(focus)
         state.value = State()
+    }
+
+    /** Stops for good. */
+    fun close() {
+        stop()
+        context.unregisterReceiver(unplugged)
     }
 
     /** Refreshes [state] with the current playback position. */

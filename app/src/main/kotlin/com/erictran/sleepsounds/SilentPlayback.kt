@@ -14,7 +14,10 @@ import java.io.Closeable
  * is recording or exempt from battery optimisation, but it leaves apps that are playing audio alone.
  */
 class SilentPlayback : Closeable {
-    private val track: AudioTrack? = try {
+    private var track: AudioTrack? = start()
+    private var lastPosition = -1
+
+    private fun start(): AudioTrack? = try {
         AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -41,6 +44,19 @@ class SilentPlayback : Closeable {
         // Recording without it is still better than not recording.
         Log.w(TAG, "Could not play silence", e)
         null
+    }
+
+    /** Starts over if the phone has stopped playing it. Call now and then, seconds apart. */
+    fun keepPlaying() {
+        val position = runCatching { track?.playbackHeadPosition }.getOrNull()
+        if (position == null || position == lastPosition) {
+            Log.w(TAG, "Silence had stopped, starting it again")
+            track?.release()
+            track = start()
+            lastPosition = -1
+        } else {
+            lastPosition = position
+        }
     }
 
     override fun close() {

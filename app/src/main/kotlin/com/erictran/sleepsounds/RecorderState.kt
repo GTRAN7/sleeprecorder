@@ -10,6 +10,10 @@ object RecorderState {
         /** [android.os.SystemClock.elapsedRealtime] at start, for a timer that survives clock changes. */
         val startedAtElapsed: Long = 0,
         val gaps: Int = 0,
+        /** The microphone is unavailable or silenced right now, for example by a phone call. */
+        val micBlocked: Boolean = false,
+        /** [android.os.SystemClock.elapsedRealtime] from which sounds are detected. */
+        val detectsFromElapsed: Long = 0,
         /** Events saved so far tonight. */
         val talking: Int = 0,
         val laughing: Int = 0,

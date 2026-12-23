@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.app.ApplicationExitInfo
 import android.content.Context
 import android.os.Build
+import androidx.annotation.RequiresApi
 
 /** Turns Android's record of why the app's process ended into a sentence for a cut-off night. */
 object ExitReasons {
@@ -17,10 +18,20 @@ object ExitReasons {
         val exits = context.getSystemService(ActivityManager::class.java)
             .getHistoricalProcessExitReasons(context.packageName, 0, 0)
         val exit = exits.filter { it.timestamp >= startedAt }.minByOrNull { it.timestamp } ?: return null
+        if (Phone.isTcl && exit.reason == ApplicationExitInfo.REASON_USER_REQUESTED && exit.description.orEmpty().contains("(system)")) {
+            return "at ${formatTimeOfDay(exit.timestamp)}, $CLOSED_BY_PHONE"
+        }
         val detail = exit.description?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
         return "at ${formatTimeOfDay(exit.timestamp)}, ${describe(exit)}$detail."
     }
 
+    /** Rewords what versions before 0.8 stored when the phone closed the app. */
+    fun readable(stored: String): String =
+        if ("[FORCE STOP]" in stored && "(system)" in stored) stored.substringBefore(", ") + ", $CLOSED_BY_PHONE" else stored
+
+    private const val CLOSED_BY_PHONE = "the phone closed the app, most likely because of its Sleep saving mode."
+
+    @RequiresApi(Build.VERSION_CODES.R)
     private fun describe(exit: ApplicationExitInfo): String = when (exit.reason) {
         ApplicationExitInfo.REASON_CRASH, ApplicationExitInfo.REASON_CRASH_NATIVE -> "Sleep Sounds crashed"
         ApplicationExitInfo.REASON_ANR -> "Sleep Sounds stopped responding"

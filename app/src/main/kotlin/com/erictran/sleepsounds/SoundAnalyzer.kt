@@ -1,5 +1,6 @@
 package com.erictran.sleepsounds
 
+import android.util.Log
 import java.io.File
 import java.util.Locale
 import kotlin.math.abs
@@ -19,12 +20,17 @@ import kotlin.math.sqrt
  * two minutes apart belong to one episode, which is stored as a single event with a 30-second
  * sample taken from its loudest stretch.
  *
+ * A clip that cannot be saved is dropped and the night goes on. Call [checkpoint] now and then so
+ * that little is lost if the app is killed.
+ *
  * Not thread safe; call everything from the recording thread.
  */
 class SoundAnalyzer(
     private val dir: File,
     private val nightStartedAt: Long,
     private val classifier: YamnetClassifier,
+    /** Nothing is detected before this much audio has gone by. */
+    private val ignoreFirstMs: Long = 0,
     private val onEvent: (SoundEvent) -> Unit = {},
 ) {
     /** Total length of the gaps so far, so that event times stay on the wall clock. */
@@ -37,21 +43,20 @@ class SoundAnalyzer(
     private val scratch = ShortArray(RING_SAMPLES)
     private val highPass = HighPass()
     private var filtered = ShortArray(0)
-    private val scoreLog = File(dir, "scores.csv").bufferedWriter()
+    private val scoreLog = NightStore.scoreLog(dir).bufferedWriter()
     private var total = 0L
     private var lastWindowAt = 0L
     private var clipIndex = 0
     private var voice: VoiceClip? = null
+    /** Where the last voice clip that was kept ends; the next one does not reach back past it. */
     private var lastVoiceEnd = 0L
+    private var voiceBlockedUntil = 0L
     private var previousWasCough = false
     private var snore: SnoreEpisode? = null
     private var previousWasSnore = false
 
-    /** FAINT_SNORE is too weak to count on its own but is taken as snoring next to clear snores. */
-    private enum class Kind { NONE, TALK, LAUGH, COUGH, SNORE, FAINT_SNORE }
-
     /** [clipStart] is where the saved audio begins; [startSample] is where the voice was first heard. */
-    private class VoiceClip(val encoder: ClipEncoder, val part: File, val clipStart: Long, val startSample: Long) {
+    private class VoiceClip(val encoder: ClipEncoder, val part: File, val clipStart: Long, val startSample: Long, val startedAt: Long) {
         var talkWindows = 0
         var laughWindows = 0
         var coughWindows = 0
@@ -61,7 +66,7 @@ class SoundAnalyzer(
         var floorDb = 0.0
     }
 
-    private class SnoreEpisode(val startSample: Long) {
+    private inner class SnoreEpisode {
         var lastHeardAt = 0L
         var windows = 0
         var clearWindows = 0
@@ -75,6 +80,55 @@ class SoundAnalyzer(
         var best = ShortArray(SNORE_SAMPLE_SAMPLES)
         var bestLength = 0
         var bestEnergy = 0.0
+
+        val tracker = BoutTracker()
+        val part = NightStore.partFile(dir, clipIndex++)
+
+        /** The sample saved so far, and how loud and long it is. */
+        var clip: File? = null
+        var clipEnergy = 0.0
+        var clipLength = 0
+        var clipPeakDb = 0f
+
+        val worthKeeping get() = windows >= MIN_SNORE_WINDOWS && clearWindows >= MIN_CLEAR_SNORE_WINDOWS
+
+        /** Saves the loudest stretch so far, unless that is already what was saved. */
+        fun saveSample() {
+            val current = blockEnergy > bestEnergy
+            val pcm = if (current) block else best
+            val length = if (current) blockLength else bestLength
+            val energy = max(blockEnergy, bestEnergy)
+            if (length == 0 || energy <= clipEnergy) return
+            val encoder = ClipEncoder(part, AudioConfig.SAMPLE_RATE)
+            try {
+                encoder.write(pcm, length)
+                encoder.finish()
+            } catch (e: Exception) {
+                encoder.abandon()
+                part.delete()
+                throw e
+            }
+            clip = NightStore.finalise(part)
+            clipEnergy = energy
+            clipLength = length
+            clipPeakDb = peakDb(peakOf(pcm, 0, length))
+        }
+
+        fun toEvent(): SoundEvent? {
+            val saved = clip ?: return null
+            val bouts = tracker.bouts()
+            return SoundEvent(
+                type = SoundType.SNORING,
+                startedAt = bouts.first().startedAt,
+                durationMs = bouts.sumOf { it.durationMs },
+                clip = saved,
+                clipMs = AudioConfig.samplesToMs(clipLength.toLong()),
+                peakDb = clipPeakDb,
+                floorDb = floorDb.toFloat(),
+                count = bursts,
+                bouts = bouts,
+            )
+        }
 
         fun keepBlockIfLouder() {
             if (blockEnergy > bestEnergy) {
@@ -101,8 +155,12 @@ class SoundAnalyzer(
         total += count
 
         voice?.let {
-            it.encoder.write(pcm, count)
-            it.peak = max(it.peak, peakOf(pcm, 0, count))
+            try {
+                it.encoder.write(pcm, count)
+                it.peak = max(it.peak, peakOf(pcm, 0, count))
+            } catch (e: Exception) {
+                dropVoice(it, e)
+            }
         }
         snore?.let { capture(it, pcm, count) }
 
@@ -116,10 +174,28 @@ class SoundAnalyzer(
     fun finish() {
         closeVoice()
         closeSnore()
-        scoreLog.close()
+        attempt("close the score log") { scoreLog.close() }
+    }
+
+    /** Saves what is known so far, including snoring that is still going on. */
+    fun checkpoint() {
+        attempt("write the score log") { scoreLog.flush() }
+        val episode = snore?.takeIf { it.worthKeeping } ?: return
+        attempt("save snoring so far") { episode.saveSample() }
+        saveEvents()
+    }
+
+    /** One failed file must not end the night. */
+    private fun attempt(what: String, action: () -> Unit) {
+        try {
+            action()
+        } catch (e: Exception) {
+            Log.e(TAG, "Could not $what", e)
+        }
     }
 
     private fun analyseWindow() {
+        if (AudioConfig.samplesToMs(total) < ignoreFirstMs) return
         val length = YamnetClassifier.WINDOW_SAMPLES
         copyRecent(length, scratch)
         var sumSquares = 0.0
@@ -135,21 +211,16 @@ class SoundAnalyzer(
         for (i in 0 until length) window[i] = (scratch[i] * scale).coerceIn(-1f, 1f)
 
         val scores = classifier.classify(window)
-        val kind = when {
-            scores.snore >= SNORE_THRESHOLD -> Kind.SNORE
-            scores.cough >= COUGH_THRESHOLD -> Kind.COUGH
-            scores.laugh >= LAUGH_THRESHOLD -> Kind.LAUGH
-            scores.talk >= TALK_THRESHOLD -> Kind.TALK
-            scores.snore >= FAINT_SNORE_THRESHOLD -> Kind.FAINT_SNORE
-            else -> Kind.NONE
-        }
+        val kind = Thresholds.kindOf(scores.talk, scores.laugh, scores.snore, scores.cough)
         val levelDb = if (meanSquare > 0) 10 * log10(meanSquare) else -100.0
-        scoreLog.write(
-            String.format(
-                Locale.US, "%d,%.0f,%.2f,%.2f,%.2f,%.2f\n",
-                AudioConfig.samplesToMs(total), levelDb, scores.talk, scores.laugh, scores.snore, scores.cough,
-            ),
-        )
+        attempt("write the score log") {
+            scoreLog.write(
+                String.format(
+                    Locale.US, "%d,%.0f,%.2f,%.2f,%.2f,%.2f\n",
+                    AudioConfig.samplesToMs(total), levelDb, scores.talk, scores.laugh, scores.snore, scores.cough,
+                ),
+            )
+        }
 
         trackVoice(kind, levelDb)
         trackSnore(kind, meanSquare, levelDb)
@@ -157,7 +228,7 @@ class SoundAnalyzer(
 
     private fun trackVoice(kind: Kind, levelDb: Double) {
         if (kind == Kind.TALK || kind == Kind.LAUGH || kind == Kind.COUGH) {
-            val clip = voice ?: openVoice()
+            val clip = voice ?: openVoice() ?: return
             when (kind) {
                 Kind.LAUGH -> clip.laughWindows++
                 Kind.COUGH -> {
@@ -174,25 +245,49 @@ class SoundAnalyzer(
         if (total - clip.lastHeardAt >= VOICE_TAIL_SAMPLES || total - clip.startSample >= VOICE_MAX_SAMPLES) closeVoice()
     }
 
-    private fun openVoice(): VoiceClip {
+    /** Null when the clip could not be started. */
+    private fun openVoice(): VoiceClip? {
+        if (total < voiceBlockedUntil) return null
         val heardFrom = max(0L, total - YamnetClassifier.WINDOW_SAMPLES - VOICE_LEAD_IN_SAMPLES)
         // Reach back up to 30 s, but not into the previous voice clip.
         val clipStart = maxOf(0L, lastVoiceEnd, total - YamnetClassifier.WINDOW_SAMPLES - VOICE_BEFORE_SAMPLES)
         val length = (total - clipStart).toInt()
         val part = NightStore.partFile(dir, clipIndex++)
-        val clip = VoiceClip(ClipEncoder(part, AudioConfig.SAMPLE_RATE), part, clipStart, max(heardFrom, clipStart))
+        val startSample = max(heardFrom, clipStart)
+        val encoder = try {
+            ClipEncoder(part, AudioConfig.SAMPLE_RATE)
+        } catch (e: Exception) {
+            Log.e(TAG, "Could not start a clip", e)
+            part.delete()
+            voiceBlockedUntil = total + RETRY_SAMPLES
+            return null
+        }
+        val clip = VoiceClip(encoder, part, clipStart, startSample, wallTimeAt(startSample))
         copyRecent(length, scratch)
-        clip.encoder.write(scratch, length)
-        clip.peak = peakOf(scratch, 0, length)
+        try {
+            encoder.write(scratch, length)
+        } catch (e: Exception) {
+            dropVoice(clip, e)
+            return null
+        }
+        // Playback begins at the sound, so a bump before it must not limit how far it is boosted.
+        val before = (startSample - clipStart).toInt()
+        clip.peak = peakOf(scratch, before, length - before)
         voice = clip
         return clip
+    }
+
+    private fun dropVoice(clip: VoiceClip, cause: Exception) {
+        Log.e(TAG, "Dropped a clip that could not be saved", cause)
+        clip.encoder.abandon()
+        clip.part.delete()
+        voice = null
+        voiceBlockedUntil = total + RETRY_SAMPLES
     }
 
     private fun closeVoice() {
         val clip = voice ?: return
         voice = null
-        lastVoiceEnd = total
-        clip.encoder.finish()
         // Laughing and coughing win over talking because the model also scores both as speech:
         // a coughing fit flips between "cough" and "speech" from one half second to the next.
         // Real speech almost never scores as a cough, so cough hits at half the speech hits
@@ -207,15 +302,26 @@ class SoundAnalyzer(
         val enough = if (type == SoundType.COUGHING) clip.coughWindows >= MIN_COUGH_WINDOWS
         else clip.talkWindows + clip.laughWindows + clip.coughWindows >= MIN_VOICE_WINDOWS
         if (!enough) {
+            clip.encoder.abandon()
             clip.part.delete()
             return
         }
+        val saved = try {
+            clip.encoder.finish()
+            NightStore.finalise(clip.part)
+        } catch (e: Exception) {
+            dropVoice(clip, e)
+            return
+        }
+        lastVoiceEnd = total
+        // The clip waits for a reply for longer than the sound itself should be said to last.
+        val soundEnd = min(total, clip.lastHeardAt + VOICE_REPORTED_TAIL_SAMPLES)
         addEvent(
             SoundEvent(
                 type = type,
-                startedAt = wallTimeAt(clip.startSample),
-                durationMs = AudioConfig.samplesToMs(total - clip.startSample),
-                clip = NightStore.finalise(clip.part),
+                startedAt = clip.startedAt,
+                durationMs = AudioConfig.samplesToMs(soundEnd - clip.startSample),
+                clip = saved,
                 clipMs = AudioConfig.samplesToMs(total - clip.clipStart),
                 leadInMs = AudioConfig.samplesToMs(clip.startSample - clip.clipStart),
                 peakDb = peakDb(clip.peak),
@@ -233,6 +339,8 @@ class SoundAnalyzer(
             if (kind == Kind.SNORE) episode.clearWindows++
             if (!previousWasSnore) episode.bursts++
             episode.lastHeardAt = total
+            val now = wallTimeAt(total)
+            episode.tracker.hear(now - AudioConfig.samplesToMs(YamnetClassifier.WINDOW_SAMPLES.toLong()), now)
             episode.blockEnergy += meanSquare
         }
         previousWasSnore = heard
@@ -243,7 +351,7 @@ class SoundAnalyzer(
 
     private fun openSnore(): SnoreEpisode {
         val length = YamnetClassifier.WINDOW_SAMPLES
-        val episode = SnoreEpisode(total - length)
+        val episode = SnoreEpisode()
         copyRecent(length, episode.block)
         episode.blockLength = length
         snore = episode
@@ -264,34 +372,20 @@ class SoundAnalyzer(
     private fun closeSnore() {
         val episode = snore ?: return
         snore = null
-        episode.keepBlockIfLouder()
         // A couple of hits, or only faint ones, are more likely a snort or heavy breathing than snoring.
-        if (episode.windows < MIN_SNORE_WINDOWS || episode.clearWindows < MIN_CLEAR_SNORE_WINDOWS) return
-        if (episode.bestLength == 0) return
-
-        val part = NightStore.partFile(dir, clipIndex++)
-        ClipEncoder(part, AudioConfig.SAMPLE_RATE).apply {
-            write(episode.best, episode.bestLength)
-            finish()
-        }
-        addEvent(
-            SoundEvent(
-                type = SoundType.SNORING,
-                startedAt = wallTimeAt(episode.startSample),
-                durationMs = AudioConfig.samplesToMs(episode.lastHeardAt - episode.startSample),
-                clip = NightStore.finalise(part),
-                clipMs = AudioConfig.samplesToMs(episode.bestLength.toLong()),
-                peakDb = peakDb(peakOf(episode.best, 0, episode.bestLength)),
-                floorDb = episode.floorDb.toFloat(),
-                count = episode.bursts,
-            ),
-        )
+        if (!episode.worthKeeping) return
+        attempt("save a snoring sample") { episode.saveSample() }
+        episode.toEvent()?.let(::addEvent)
     }
 
     private fun addEvent(event: SoundEvent) {
         events += event
-        NightStore.writeEvents(dir, events)
+        saveEvents()
         onEvent(event)
+    }
+
+    private fun saveEvents() = attempt("save the list of events") {
+        NightStore.writeEvents(dir, events + listOfNotNull(snore?.toEvent()))
     }
 
     /** Copies the most recent [length] samples, oldest first, into the start of [into]. */
@@ -311,18 +405,10 @@ class SoundAnalyzer(
     private fun peakDb(peak: Int): Float = if (peak > 0) (20 * log10(peak / FULL_SCALE)).toFloat() else -100f
 
     private companion object {
+        const val TAG = "SoundAnalyzer"
         const val FULL_SCALE = 32768.0
         const val HOP_SAMPLES = AudioConfig.SAMPLE_RATE / 2
         const val RING_SAMPLES = AudioConfig.SAMPLE_RATE * 40
-
-        // Tuned on one real night so far (2 October 2026).
-        const val TALK_THRESHOLD = 0.5f
-        const val LAUGH_THRESHOLD = 0.1f
-        const val SNORE_THRESHOLD = 0.3f
-        const val FAINT_SNORE_THRESHOLD = 0.1f
-
-        // Chosen from sample recordings only; at bedroom distance quiet coughs often score as speech.
-        const val COUGH_THRESHOLD = 0.5f
 
         // Bring each window to about -25 dBFS, boosting by at most 30 dB.
         const val TARGET_RMS = 0.056
@@ -330,8 +416,14 @@ class SoundAnalyzer(
 
         const val VOICE_LEAD_IN_SAMPLES = AudioConfig.SAMPLE_RATE * 3
         const val VOICE_BEFORE_SAMPLES = AudioConfig.SAMPLE_RATE * 30
-        const val VOICE_TAIL_SAMPLES = AudioConfig.SAMPLE_RATE * 4
-        const val VOICE_MAX_SAMPLES = AudioConfig.SAMPLE_RATE * 120
+
+        // Sounds closer together than this share one clip, so a conversation is not chopped up.
+        const val VOICE_TAIL_SAMPLES = AudioConfig.SAMPLE_RATE * 13
+        const val VOICE_REPORTED_TAIL_SAMPLES = AudioConfig.SAMPLE_RATE * 4L
+        const val VOICE_MAX_SAMPLES = AudioConfig.SAMPLE_RATE * 300
+
+        /** How long to wait after a clip could not be saved before trying another. */
+        const val RETRY_SAMPLES = AudioConfig.SAMPLE_RATE * 10
         const val MIN_VOICE_WINDOWS = 3
         const val MIN_LAUGH_WINDOWS = 2
         const val MIN_COUGH_WINDOWS = 1

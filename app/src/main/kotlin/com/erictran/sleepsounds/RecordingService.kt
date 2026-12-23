@@ -12,6 +12,7 @@ import android.content.pm.ServiceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.AudioRecordingConfiguration
 import android.media.MediaRecorder
 import android.os.Handler
 import android.os.IBinder
@@ -23,6 +24,8 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import java.io.IOException
+import java.util.concurrent.Executor
 import kotlin.math.log10
 
 /**
@@ -36,6 +39,10 @@ class RecordingService : Service() {
 
     @Volatile
     private var running = false
+
+    /** The phone is feeding this app silence, because a call or another app has the microphone. */
+    @Volatile
+    private var silenced = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -56,14 +63,17 @@ class RecordingService : Service() {
             ServiceCompat.startForeground(
                 this, NOTIFICATION_ID, buildNotification(startedAt), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
             )
-        } catch (e: SecurityException) {
+        } catch (e: RuntimeException) {
             Log.e(TAG, "Not allowed to start recording", e)
             RecorderState.status.value = RecorderState.Status(error = "Android did not allow recording to start.")
             return
         }
         wakeLock = getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SleepSounds:recording")
-            .apply { acquire(WAKE_LOCK_LIMIT_MS) }
+            .apply {
+                setReferenceCounted(false)
+                acquire(WAKE_LOCK_LIMIT_MS)
+            }
 
         running = true
         worker = Thread({ record(startedAt) }, "recorder").apply { start() }
@@ -71,10 +81,13 @@ class RecordingService : Service() {
 
     private fun record(startedAt: Long) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
-        val dir = NightStore.create(this, startedAt)
+        val settings = AppSettings(this)
+        val dir = NightStore.create(NightStore.root(this), startedAt)
         val gaps = mutableListOf<Gap>()
         var samples = 0L
         var error: String? = null
+        var autoStopped = false
+        var blockedMs = 0L
         var audio: AudioRecord? = null
         val silence = SilentPlayback()
         var classifier: YamnetClassifier? = null
@@ -84,24 +97,36 @@ class RecordingService : Service() {
             NightStore.writeMeta(dir, startedAt, null, 0, gaps)
             val startedAtElapsed = SystemClock.elapsedRealtime()
             RecorderState.status.value =
-                RecorderState.Status(recording = true, nightId = dir.name, startedAtElapsed = startedAtElapsed)
+                RecorderState.Status(
+                    recording = true,
+                    nightId = dir.name,
+                    startedAtElapsed = startedAtElapsed,
+                    detectsFromElapsed = startedAtElapsed + settings.detectAfterMs,
+                )
+            val stopAtElapsed = startedAtElapsed + (settings.runTimeMs(startedAt) ?: Long.MAX_VALUE / 2)
 
             val model = YamnetClassifier(this).also { classifier = it }
-            val listener = SoundAnalyzer(dir, startedAt, model, ::countEvent).also { analyzer = it }
+            val listener = SoundAnalyzer(dir, startedAt, model, settings.detectAfterMs, ::countEvent).also { analyzer = it }
 
             val buffer = ShortArray(AudioConfig.SAMPLE_RATE / 10)
             var samplesAtLastSave = 0L
             // How far wall time is ahead of recorded audio. It creeps slowly as the two clocks
             // drift, so follow it and treat only a sudden jump as lost audio.
             var lagMs = 0.0
+            var zeroMs = 0L
 
             while (running) {
+                if (SystemClock.elapsedRealtime() >= stopAtElapsed) {
+                    autoStopped = true
+                    break
+                }
                 val input = audio ?: openMicrophone().also { audio = it }
                 val read = input?.read(buffer, 0, buffer.size) ?: 0
                 if (read <= 0) {
                     Log.w(TAG, "Microphone unavailable (read=$read), retrying")
                     input?.release()
                     audio = null
+                    setMicBlocked(true)
                     SystemClock.sleep(MIC_RETRY_MS)
                     continue
                 }
@@ -110,6 +135,13 @@ class RecordingService : Service() {
                 val firstRead = samples == 0L
                 samples += read
                 RecorderState.levelDb.value = levelDb(buffer, read)
+
+                // A working microphone always has some noise; nothing but zeros means it is muted.
+                val readMs = AudioConfig.samplesToMs(read.toLong())
+                zeroMs = if ((0 until read).all { buffer[it] == 0.toShort() }) zeroMs + readMs else 0
+                val blocked = silenced || zeroMs >= MUTED_AFTER_MS
+                if (blocked) blockedMs += readMs
+                setMicBlocked(blocked)
 
                 val audioMs = AudioConfig.samplesToMs(samples)
                 val lagNow = (SystemClock.elapsedRealtime() - startedAtElapsed - audioMs).toDouble()
@@ -129,7 +161,14 @@ class RecordingService : Service() {
                 // Save progress now and then, so a night that gets killed still knows how long it ran.
                 if (samples - samplesAtLastSave >= SAVE_EVERY_SAMPLES) {
                     samplesAtLastSave = samples
-                    NightStore.writeMeta(dir, startedAt, null, samples, gaps)
+                    try {
+                        NightStore.writeMeta(dir, startedAt, null, samples, gaps, blockedMs = blockedMs)
+                    } catch (e: IOException) {
+                        Log.e(TAG, "Could not save progress", e)
+                    }
+                    listener.checkpoint()
+                    silence.keepPlaying()
+                    wakeLock?.acquire(WAKE_LOCK_LIMIT_MS)
                     if (dir.usableSpace < MIN_FREE_BYTES) {
                         error = "Stopped because the phone is almost out of storage."
                         break
@@ -142,15 +181,25 @@ class RecordingService : Service() {
         } finally {
             audio?.release()
             silence.close()
+            runCatching { analyzer?.finish() }.onFailure { Log.e(TAG, "Could not finish the last clips", it) }
             runCatching {
-                analyzer?.finish()
-                NightStore.writeMeta(dir, startedAt, System.currentTimeMillis(), samples, gaps, stopReason = error)
+                NightStore.writeMeta(dir, startedAt, System.currentTimeMillis(), samples, gaps, error, blockedMs)
             }.onFailure { Log.e(TAG, "Could not finalise the night", it) }
             runCatching { classifier?.close() }
             RecorderState.levelDb.value = RecorderState.SILENCE_DB
             RecorderState.status.value = RecorderState.Status(error = error)
+            if (error != null) {
+                notifyResult("Recording stopped early", error)
+            } else if (autoStopped) {
+                notifyResult("Your night is ready", eventCounts(analyzer?.events.orEmpty()))
+            }
             mainHandler.post(::shutDown)
         }
+    }
+
+    private fun setMicBlocked(blocked: Boolean) {
+        val status = RecorderState.status.value
+        if (status.micBlocked != blocked) RecorderState.status.value = status.copy(micBlocked = blocked)
     }
 
     private fun countEvent(event: SoundEvent) {
@@ -160,7 +209,7 @@ class RecordingService : Service() {
             SoundType.LAUGHING -> status.copy(laughing = status.laughing + 1)
             SoundType.SNORING -> status.copy(snoring = status.snoring + 1)
             SoundType.COUGHING -> status.copy(coughing = status.coughing + 1)
-            SoundType.RECORDING -> status
+            SoundType.RECORDING, SoundType.UNKNOWN -> status
         }
     }
 
@@ -186,6 +235,12 @@ class RecordingService : Service() {
             record.release()
             return null
         }
+        silenced = false
+        record.registerAudioRecordingCallback(Executor { it.run() }, object : AudioManager.AudioRecordingCallback() {
+            override fun onRecordingConfigChanged(configs: List<AudioRecordingConfiguration>) {
+                configs.firstOrNull { it.clientAudioSessionId == record.audioSessionId }?.let { silenced = it.isClientSilenced }
+            }
+        })
         record.startRecording()
         return record
     }
@@ -239,12 +294,34 @@ class RecordingService : Service() {
             .build()
     }
 
+    /** Shown silently: it is read in the morning and must not wake anyone. */
+    private fun notifyResult(title: String, text: String) {
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(
+            NotificationChannel(RESULT_CHANNEL_ID, "Finished nights", NotificationManager.IMPORTANCE_LOW),
+        )
+        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        manager.notify(
+            RESULT_NOTIFICATION_ID,
+            NotificationCompat.Builder(this, RESULT_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_moon)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setAutoCancel(true)
+                .setContentIntent(open)
+                .build(),
+        )
+    }
+
     companion object {
         private const val TAG = "RecordingService"
         private const val ACTION_START = "com.erictran.sleepsounds.START"
         private const val ACTION_STOP = "com.erictran.sleepsounds.STOP"
         private const val CHANNEL_ID = "recording"
         private const val NOTIFICATION_ID = 1
+        private const val RESULT_CHANNEL_ID = "results"
+        private const val RESULT_NOTIFICATION_ID = 2
+        private const val MUTED_AFTER_MS = 5_000L
         private const val WAKE_LOCK_LIMIT_MS = 18 * 60 * 60 * 1000L
         private const val MIN_FREE_BYTES = 50L * 1024 * 1024
         private const val MIC_RETRY_MS = 1000L
