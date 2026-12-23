@@ -9,12 +9,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.io.IOException
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
@@ -25,7 +27,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val backupMessage = MutableStateFlow<String?>(null)
     val backupRunning = MutableStateFlow(false)
 
+    val dreams = MutableStateFlow<List<Dream>>(emptyList())
+
+    /** Clips listened to and in total while looking for dream logs. */
+    val dreamProgress = MutableStateFlow<Pair<Int, Int>?>(null)
+    val dreamProblem = MutableStateFlow<DreamProblem?>(null)
+
+    enum class DreamProblem { NOT_SUPPORTED, LANGUAGE_MISSING, FAILED }
+
     private val root = NightStore.root(app)
+    private val dreamRoot = DreamStore.root(app)
+    private val transcriber = Transcriber(app)
+    private val search = DreamSearch(dreamRoot, transcriber::transcribe)
+    private val searchAgain = MutableStateFlow(0)
     private val loading = Mutex()
 
     init {
@@ -36,6 +50,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val changed = withContext(Dispatchers.IO) { NightStore.maintain(nights.value) }
                 if (changed) refresh()
             }
+        }
+        // Never during a recording: starting one stops the search, which carries on afterwards.
+        viewModelScope.launch {
+            combine(RecorderState.status.map { it.recording }.distinctUntilChanged(), searchAgain) { recording, _ -> recording }
+                .collectLatest { recording ->
+                    try {
+                        if (!recording) findDreams()
+                    } finally {
+                        dreamProgress.value = null
+                    }
+                }
         }
         // Only while something plays: this process also lives through the night.
         viewModelScope.launch {
@@ -53,10 +78,53 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         nights.value = withContext(Dispatchers.IO) {
             NightStore.loadAll(root, activeId) { startedAt -> ExitReasons.explain(getApplication(), startedAt) }
         }
+        dreams.value = withContext(Dispatchers.IO) { DreamStore.loadAll(dreamRoot) }
+    }
+
+    private suspend fun findDreams() {
+        refresh()
+        dreamProblem.value = null
+        val since = AppSettings(getApplication()).dreamsSince
+        val recent = nights.value.filter { it.startedAt >= since }
+        if (!transcriber.available) {
+            dreamProblem.value = DreamProblem.NOT_SUPPORTED
+            return
+        }
+        try {
+            val changed = withContext(Dispatchers.IO) { search.run(recent) { done, total -> dreamProgress.value = done to total } }
+            if (changed) refresh()
+        } catch (e: Transcriber.LanguageMissing) {
+            dreamProblem.value = DreamProblem.LANGUAGE_MISSING
+        } catch (e: IOException) {
+            Log.e(TAG, "Could not look for dream logs", e)
+            dreamProblem.value = DreamProblem.FAILED
+        }
+    }
+
+    fun searchForDreams() {
+        searchAgain.value++
+    }
+
+    fun downloadSpeech() = transcriber.downloadLanguage()
+
+    /** Saves clips the user says are a dream log. Without [heard] they are listened to next. */
+    fun markDream(night: Night, events: List<SoundEvent>, heard: String?) = edit(then = ::searchForDreams) { search.mark(night, events, heard) }
+
+    fun dismissDream(night: Night, unsure: SpeechMarks.Unsure) = edit { DreamSearch.dismiss(night.dir, unsure.clips) }
+
+    fun setDreamText(dream: Dream, text: String) = edit { DreamStore.setText(dream, text) }
+
+    /** Deletes a dream from the journal. If [wasDream] is false its clips count as sleep talking again. */
+    fun deleteDream(dream: Dream, wasDream: Boolean) {
+        if (player.state.value.clip == dream.audio) player.stop()
+        edit {
+            if (!wasDream && dream.nightId.isNotEmpty()) DreamSearch.unmark(File(root, dream.nightId), dream.id)
+            DreamStore.delete(dream)
+        }
     }
 
     /** Changes something on disk, then shows the result. */
-    private fun edit(change: () -> Unit) {
+    private fun edit(then: () -> Unit = {}, change: () -> Unit) {
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
                 try {
@@ -66,6 +134,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             refresh()
+            then()
         }
     }
 
@@ -87,15 +156,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun backUp(to: Uri) = transfer("Backing up…") {
         val out = getApplication<Application>().contentResolver.openOutputStream(to, "wt") ?: throw IOException("Could not open the file.")
-        val count = Backup.export(root, RecorderState.status.value.nightId, out)
-        "Backed up ${countOf(count, "night")}."
+        val count = Backup.export(root, dreamRoot, RecorderState.status.value.nightId, out)
+        "Backed up ${describe(count)}."
     }
 
     fun restore(from: Uri) = transfer("Restoring…") {
         val input = getApplication<Application>().contentResolver.openInputStream(from) ?: throw IOException("Could not open the file.")
-        val count = input.use { Backup.restore(root, it) }
-        if (count == 0) "Every night in this backup is already here." else "Restored ${countOf(count, "night")}."
+        val count = input.use { Backup.restore(root, dreamRoot, it) }
+        if (count.nights + count.dreams == 0) "Everything in this backup is already here." else "Restored ${describe(count)}."
     }
+
+    private fun describe(count: Backup.Count) =
+        countOf(count.nights, "night") + if (count.dreams > 0) " and ${countOf(count.dreams, "dream")}" else ""
 
     private fun transfer(progress: String, action: () -> String) {
         if (backupRunning.value) return

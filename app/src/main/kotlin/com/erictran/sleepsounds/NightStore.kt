@@ -65,6 +65,8 @@ data class SoundEvent(
     val favorite: Boolean = false,
     /** Marked by the user as not a real sound: kept, but left out of every count. */
     val rejected: Boolean = false,
+    /** The dream in the journal that this clip is part of. */
+    val dreamId: String? = null,
 ) {
     /** When the sound was going on: its bouts, or all of it. */
     val parts: List<Bout> get() = bouts.ifEmpty { listOf(Bout(startedAt, durationMs)) }
@@ -88,14 +90,17 @@ data class Night(
     val blockedMs: Long = 0,
     val tags: Set<String> = emptySet(),
     val note: String = "",
+    /** Clips that may be a dream log; the user is asked. */
+    val unsure: List<SpeechMarks.Unsure> = emptyList(),
 ) {
-    /** The events that count: everything not marked as a false alarm. */
-    val heard: List<SoundEvent> get() = events.filterNot { it.rejected }
+    /** The events that count: no false alarms, and no dream logs, which are said while awake. */
+    val heard: List<SoundEvent> get() = events.filterNot { it.rejected || it.dreamId != null }
 }
 
 /**
  * One folder per night under the app's private storage: `night.json`, `events.json`, one
- * `clip_NNNN.m4a` per event, `notes.json` (what the user wrote about the night) and `scores.csv`
+ * `clip_NNNN.m4a` per event, `notes.json` (what the user wrote about the night),
+ * `speech.json` (which clips are dream logs, see [SpeechMarks]) and `scores.csv`
  * (what the classifier heard, for tuning; compressed once the night is over). A clip being
  * written carries a `.part` suffix until it is finalised, because an unfinalised MP4 cannot be
  * played.
@@ -117,12 +122,11 @@ object NightStore {
 
     fun root(context: Context) = File(context.filesDir, "nights")
 
-    fun create(root: File, startedAt: Long): File {
-        val id = Instant.ofEpochMilli(startedAt).atZone(ZoneId.systemDefault()).format(idFormat)
-        return File(root, id).apply { mkdirs() }
-    }
+    fun create(root: File, startedAt: Long): File = File(root, idFor(startedAt)).apply { mkdirs() }
 
-    private fun startTimeFromId(id: String): Long? = runCatching {
+    fun idFor(startedAt: Long): String = Instant.ofEpochMilli(startedAt).atZone(ZoneId.systemDefault()).format(idFormat)
+
+    fun startTimeFromId(id: String): Long? = runCatching {
         LocalDateTime.parse(id, idFormat).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
     }.getOrNull()
 
@@ -182,7 +186,7 @@ object NightStore {
     }
 
     /** The old contents survive if the phone dies or runs out of space halfway. */
-    private fun writeAtomically(target: File, text: String) {
+    fun writeAtomically(target: File, text: String) {
         val tmp = File(target.parentFile, "${target.name}.tmp")
         FileOutputStream(tmp).use {
             it.write(text.toByteArray())
@@ -229,6 +233,8 @@ object NightStore {
         }
         val durationMs = AudioConfig.samplesToMs(meta.optLong("samples"))
         val notes = readObject(File(dir, NOTES))
+        val marks = SpeechMarks.read(dir)
+        val events = if (File(dir, EVENTS).exists()) readEvents(dir) else legacyEvents(dir, startedAt, durationMs)
         return Night(
             id = dir.name,
             dir = dir,
@@ -236,12 +242,14 @@ object NightStore {
             endedAt = endedAt,
             durationMs = durationMs,
             gaps = readGaps(meta),
-            events = if (File(dir, EVENTS).exists()) readEvents(dir) else legacyEvents(dir, startedAt, durationMs),
+            events = events.map { it.copy(dreamId = marks.dreams[it.clip.name]) },
             sizeBytes = dir.listFiles().orEmpty().sumOf { it.length() },
             stopReason = meta.optString("stopReason").ifEmpty { null }?.let(ExitReasons::readable),
             blockedMs = meta.optLong("blockedMs"),
             tags = notes?.optJSONArray("tags")?.let { tags -> List(tags.length()) { tags.optString(it) }.toSet() }.orEmpty(),
             note = notes?.optString("note").orEmpty(),
+            // A clip may have been deleted since.
+            unsure = marks.unsure.filter { u -> u.clips.all { File(dir, it).exists() } },
         )
     }
 

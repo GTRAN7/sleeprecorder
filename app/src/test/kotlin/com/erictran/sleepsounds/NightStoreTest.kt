@@ -20,11 +20,13 @@ class NightStoreTest {
     @get:Rule
     val folder = TemporaryFolder()
     private lateinit var root: File
+    private lateinit var dreams: File
     private val start = 1_795_000_000_000L
 
     @Before
     fun setUp() {
         root = folder.newFolder("nights")
+        dreams = folder.newFolder("dreams")
     }
 
     private fun load(explain: (Long) -> String? = { null }) = NightStore.loadAll(root, null, explain)
@@ -134,25 +136,25 @@ class NightStoreTest {
         save()
         save(start + 24 * HOUR)
         val zip = ByteArrayOutputStream()
-        assertEquals(2, Backup.export(root, null, zip))
+        assertEquals(Backup.Count(2, 0), Backup.export(root, dreams, null, zip))
         NightStore.delete(load().first())
-        assertEquals(1, Backup.restore(root, ByteArrayInputStream(zip.toByteArray())))
+        assertEquals(Backup.Count(1, 0), Backup.restore(root, dreams, ByteArrayInputStream(zip.toByteArray())))
         assertEquals(listOf(2, 2), load().map { it.events.size })
-        assertEquals(0, Backup.restore(root, ByteArrayInputStream(zip.toByteArray())))
+        assertEquals(Backup.Count(0, 0), Backup.restore(root, dreams, ByteArrayInputStream(zip.toByteArray())))
     }
 
     @Test
     fun restoreRejectsOtherFilesAndPathsOutsideTheFolder() {
         val zip = ByteArrayOutputStream()
         ZipOutputStream(zip).use {
-            for (name in listOf("../evil.txt", "2026-01-01_000000/../../evil.txt", "2026-01-01_000000/..", "notes.txt")) {
+            for (name in listOf("../evil.txt", "2026-01-01_000000/../../evil.txt", "2026-01-01_000000/..", "notes.txt", "dreams/../evil.txt", "dreams/2026-01-01_000000/../x")) {
                 it.putNextEntry(ZipEntry(name))
                 it.write(1)
                 it.closeEntry()
             }
         }
-        assertThrows(IOException::class.java) { Backup.restore(root, ByteArrayInputStream(zip.toByteArray())) }
-        assertEquals(listOf("nights"), folder.root.list()!!.toList())
-        assertThrows(IOException::class.java) { Backup.restore(root, ByteArrayInputStream("not a zip".toByteArray())) }
+        assertThrows(IOException::class.java) { Backup.restore(root, dreams, ByteArrayInputStream(zip.toByteArray())) }
+        assertEquals(listOf("dreams", "nights"), folder.root.list()!!.sorted())
+        assertThrows(IOException::class.java) { Backup.restore(root, dreams, ByteArrayInputStream("not a zip".toByteArray())) }
     }
 }

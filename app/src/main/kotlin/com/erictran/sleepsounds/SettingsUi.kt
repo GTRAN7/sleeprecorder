@@ -84,7 +84,7 @@ fun SettingsScreen(vm: MainViewModel, nights: List<Night>) {
         val size = Formatter.formatShortFileSize(context, nights.sumOf { it.sizeBytes })
         SettingCard(
             "Backup",
-            "${countOf(nights.size, "night")}, $size, only on this phone. The backup file is not encrypted, so keep it somewhere private.",
+            "${countOf(nights.size, "night")}, $size, and your dreams, only on this phone. The backup file is not encrypted, so keep it somewhere private.",
         ) {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(

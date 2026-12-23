@@ -28,6 +28,12 @@ class AppSettings(context: Context) {
         get() = prefs.getBoolean("sleepSavingHintHidden", false)
         set(value) = prefs.edit().putBoolean("sleepSavingHintHidden", value).apply()
 
+    /** Nights from before dream logs existed are not searched for them, except the last day's. */
+    val dreamsSince: Long
+        get() = prefs.getLong("dreamsSince", 0).takeIf { it > 0 } ?: (System.currentTimeMillis() - 24 * 3_600_000L).also {
+            prefs.edit().putLong("dreamsSince", it).apply()
+        }
+
     val detectAfterMs get() = detectAfterMinutes * 60_000L
 
     /** How long a recording started at [startedAt] may run, or null for no limit. */

@@ -51,6 +51,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
@@ -99,11 +100,15 @@ class ClipActions(
     val onFavorite: (SoundEvent, Boolean) -> Unit,
     val onReject: (SoundEvent, Boolean) -> Unit,
     val onDelete: (SoundEvent) -> Unit,
+    val onMarkDream: (SoundEvent) -> Unit,
+    val onOpenDream: (String) -> Unit,
 )
 
 private const val FILTER_ALL = "all"
 private const val FILTER_FAVORITES = "favorites"
 private const val FILTER_REJECTED = "rejected"
+private const val FILTER_DREAMS = "dreams"
+val DreamColor = Color(0xFF9085E9)
 
 /** Everything caught during one night, in order, with a strip showing when it happened. */
 @Composable
@@ -120,9 +125,11 @@ fun NightScreen(
     var filter by rememberSaveable { mutableStateOf(FILTER_ALL) }
     var deletingNight by remember { mutableStateOf(false) }
     val events = night.events.sortedBy { it.startedAt }
-    val heard = events.filterNot { it.rejected }
+    val heard = events.filterNot { it.rejected || it.dreamId != null }
+    val dreamLogs = events.filter { it.dreamId != null && !it.rejected }
     val filters = buildList {
-        add(Triple(FILTER_ALL, "All", heard))
+        add(Triple(FILTER_ALL, "All", events.filterNot { it.rejected }))
+        add(Triple(FILTER_DREAMS, "Dream logs", dreamLogs))
         add(Triple(FILTER_FAVORITES, "Favorites", heard.filter { it.favorite }))
         SoundType.entries.forEach { type -> add(Triple(type.name, type.label, heard.filter { it.type == type })) }
         add(Triple(FILTER_REJECTED, "Not real", events.filter { it.rejected }))
@@ -278,7 +285,7 @@ private fun shareClip(context: Context, event: SoundEvent) {
 }
 
 @Composable
-private fun ConfirmDelete(title: String, text: String, onConfirm: () -> Unit, onDismiss: () -> Unit) {
+fun ConfirmDelete(title: String, text: String, onConfirm: () -> Unit, onDismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
@@ -375,8 +382,9 @@ fun EventRow(
                 }
                 Column(Modifier.weight(1f).padding(horizontal = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.size(10.dp).clip(CircleShape).background(event.type.color()))
-                        Text(event.type.label, style = MaterialTheme.typography.titleMedium)
+                        val isDream = event.dreamId != null
+                        Box(Modifier.size(10.dp).clip(CircleShape).background(if (isDream) DreamColor else event.type.color()))
+                        Text(if (isDream) "Dream log" else event.type.label, style = MaterialTheme.typography.titleMedium)
                         Text(
                             formatPreciseTime(event.startedAt),
                             style = TextStyle(fontFeatureSettings = "tnum"),
@@ -416,6 +424,17 @@ fun EventRow(
                             menuOpen = false
                             shareClip(context, event)
                         })
+                        if (event.dreamId != null) {
+                            DropdownMenuItem(text = { Text("Open in dream journal") }, onClick = {
+                                menuOpen = false
+                                actions.onOpenDream(event.dreamId)
+                            })
+                        } else if (event.type in DreamSearch.VOICES) {
+                            DropdownMenuItem(text = { Text("This is a dream log") }, onClick = {
+                                menuOpen = false
+                                actions.onMarkDream(event)
+                            })
+                        }
                         DropdownMenuItem(text = { Text(if (event.rejected) "This is a real sound" else "Not a real sound") }, onClick = {
                             menuOpen = false
                             actions.onReject(event, !event.rejected)

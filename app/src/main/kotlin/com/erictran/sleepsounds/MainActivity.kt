@@ -115,6 +115,7 @@ fun SoundType.color(): Color = when (this) {
 private enum class Tab(val label: String, val icon: Int) {
     RECORD("Record", R.drawable.ic_mic),
     NIGHTS("Nights", R.drawable.ic_moon),
+    DREAMS("Dreams", R.drawable.ic_dream),
     TRENDS("Trends", R.drawable.ic_chart),
     SETTINGS("Settings", R.drawable.ic_settings),
 }
@@ -127,6 +128,8 @@ private fun App(vm: MainViewModel = viewModel()) {
     val playback by vm.player.state.collectAsStateWithLifecycle()
     var tab by rememberSaveable { mutableStateOf(Tab.RECORD) }
     var openNightId by rememberSaveable { mutableStateOf<String?>(null) }
+    var openDreamId by rememberSaveable { mutableStateOf<String?>(null) }
+    val dreams by vm.dreams.collectAsStateWithLifecycle()
     var micDenied by rememberSaveable { mutableStateOf(false) }
 
     val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
@@ -136,6 +139,28 @@ private fun App(vm: MainViewModel = viewModel()) {
             vm.player.stop()
             RecordingService.start(context)
         }
+    }
+
+    val openDream = dreams.firstOrNull { it.id == openDreamId }
+    if (openDream != null) {
+        val close = {
+            vm.player.stop()
+            openDreamId = null
+        }
+        BackHandler(onBack = close)
+        DreamScreen(
+            dream = openDream,
+            playback = playback.takeIf { it.clip == openDream.audio },
+            canPlay = !status.recording,
+            onBack = close,
+            onTogglePlay = { vm.player.toggle(openDream.asEvent()) },
+            onText = { vm.setDreamText(openDream, it) },
+            onDelete = { wasDream ->
+                openDreamId = null
+                vm.deleteDream(openDream, wasDream)
+            },
+        )
+        return
     }
 
     val openNight = nights.firstOrNull { it.id == openNightId }
@@ -150,7 +175,7 @@ private fun App(vm: MainViewModel = viewModel()) {
             playback = playback,
             canPlay = !status.recording,
             onBack = close,
-            actions = vm.actionsFor(openNight),
+            actions = vm.actionsFor(openNight) { openDreamId = it },
             onNotes = { tags, note -> vm.setNotes(openNight, tags, note) },
             onDeleteNight = {
                 openNightId = null
@@ -218,12 +243,13 @@ private fun App(vm: MainViewModel = viewModel()) {
                                     event = event,
                                     playback = playback.takeIf { it.clip == event.clip },
                                     canPlay = true,
-                                    actions = vm.actionsFor(latest),
+                                    actions = vm.actionsFor(latest) { openDreamId = it },
                                 )
                             }
                         }
                     }
                 }
+                Tab.DREAMS -> dreamList(vm, nights, dreams, playback, canPlay = !status.recording, onOpen = { openDreamId = it })
                 Tab.TRENDS -> item { TrendsScreen(nights) }
                 Tab.SETTINGS -> item { SettingsScreen(vm, nights) }
                 Tab.NIGHTS -> {
@@ -247,11 +273,13 @@ private fun App(vm: MainViewModel = viewModel()) {
     }
 }
 
-private fun MainViewModel.actionsFor(night: Night) = ClipActions(
+private fun MainViewModel.actionsFor(night: Night, openDream: (String) -> Unit) = ClipActions(
     onTogglePlay = player::toggle,
     onFavorite = { event, favorite -> setFavorite(night, event, favorite) },
     onReject = { event, rejected -> setRejected(night, event, rejected) },
     onDelete = { delete(night, it) },
+    onMarkDream = { markDream(night, listOf(it), heard = null) },
+    onOpenDream = openDream,
 )
 
 @Composable
@@ -316,7 +344,7 @@ private fun RecorderPanel(
                     contentPadding = PaddingValues(0.dp),
                 ) { Text("Start", style = MaterialTheme.typography.headlineSmall) }
                 Text(
-                    "Leave the phone near your bed, plugged in.",
+                    "Leave the phone near your bed, plugged in.\nWoke from a dream? Say “dream log”, then describe it.",
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
                 )
