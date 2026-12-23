@@ -76,6 +76,7 @@ class RecordingService : Service() {
         var samples = 0L
         var error: String? = null
         var audio: AudioRecord? = null
+        val silence = SilentPlayback()
         var classifier: YamnetClassifier? = null
         var analyzer: SoundAnalyzer? = null
 
@@ -140,6 +141,7 @@ class RecordingService : Service() {
             error = "Recording stopped unexpectedly: ${e.message ?: e.javaClass.simpleName}"
         } finally {
             audio?.release()
+            silence.close()
             runCatching {
                 analyzer?.finish()
                 NightStore.writeMeta(dir, startedAt, System.currentTimeMillis(), samples, gaps, stopReason = error)
