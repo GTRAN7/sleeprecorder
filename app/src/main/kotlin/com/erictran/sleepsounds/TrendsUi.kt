@@ -47,9 +47,10 @@ private const val MAX_NIGHTS = 14
 
 /** How often each kind of sound happens, night to night and through the night. */
 @Composable
-fun TrendsScreen(nights: List<Night>) {
+fun TrendsScreen(nights: List<Night>, dreams: List<Dream>) {
     val analysed = nights.filter { it.countsForTrends() }
     if (analysed.isEmpty()) {
+        DreamTrendCard(nights, dreams)
         Text(
             "Trends appear after your first night of at least 3 hours.",
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -133,6 +134,8 @@ fun TrendsScreen(nights: List<Night>) {
             }
         }
 
+        DreamTrendCard(nights, dreams)
+
         val leftOut = nights.count { it.durationMs < MIN_TREND_NIGHT_MS }
         if (leftOut > 0) {
             Text(
@@ -142,6 +145,16 @@ fun TrendsScreen(nights: List<Night>) {
                 modifier = Modifier.padding(horizontal = 4.dp),
             )
         }
+    }
+}
+
+@Composable
+private fun DreamTrendCard(nights: List<Night>, dreams: List<Dream>) {
+    val trend = dreamTrend(nights.take(MAX_NIGHTS), dreams)
+    if (trend.answered == 0) return
+    ChartCard(title = "Dreams", subtitle = "From your check-ins and dream logs, last $MAX_NIGHTS recordings") {
+        Text("Remembered a dream: ${trend.dreamed} of ${countOf(trend.answered, "night")}")
+        Text("Knew I was dreaming: ${trend.lucid} of ${countOf(trend.answered, "night")}")
     }
 }
 

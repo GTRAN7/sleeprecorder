@@ -112,6 +112,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun dismissDream(night: Night, unsure: SpeechMarks.Unsure) = edit { DreamSearch.dismiss(night.dir, unsure.clips) }
 
+    fun setDreamDetails(dream: Dream, details: DreamDetails) = edit { DreamStore.setDetails(dream, details) }
+
+    fun setCheckIn(night: Night, checkIn: CheckIn) = edit { CheckIn.write(night.dir, checkIn) }
+
     fun setDreamText(dream: Dream, text: String) = edit { DreamStore.setText(dream, text) }
 
     /** Deletes a dream from the journal. If [wasDream] is false its clips count as sleep talking again. */

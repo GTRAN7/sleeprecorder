@@ -92,6 +92,7 @@ data class Night(
     val note: String = "",
     /** Clips that may be a dream log; the user is asked. */
     val unsure: List<SpeechMarks.Unsure> = emptyList(),
+    val checkIn: CheckIn = CheckIn(),
 ) {
     /** The events that count: no false alarms, and no dream logs, which are said while awake. */
     val heard: List<SoundEvent> get() = events.filterNot { it.rejected || it.dreamId != null }
@@ -250,6 +251,7 @@ object NightStore {
             note = notes?.optString("note").orEmpty(),
             // A clip may have been deleted since.
             unsure = marks.unsure.filter { u -> u.clips.all { File(dir, it).exists() } },
+            checkIn = CheckIn.read(dir),
         )
     }
 

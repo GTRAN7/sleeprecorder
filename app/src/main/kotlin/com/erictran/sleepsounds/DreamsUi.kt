@@ -16,12 +16,14 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -89,21 +91,31 @@ fun LazyListScope.dreamList(
         item {
             Text(
                 "When you wake up while recording, say “dream log” and describe your dream. " +
-                    "It will be written down here after you stop the recording.",
+                    "It will be written down here after you stop the recording. “Morning dream log” works too, and is labeled Morning.",
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(4.dp),
             )
         }
     }
+    if (dreams.size >= 2) item { RepeatsCard(dreams) }
     items(dreams, key = { it.id }) { dream ->
         Card(
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
             modifier = Modifier.clip(CardDefaults.shape).clickable { onOpen(dream.id) },
         ) {
             Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(formatStart(dream.startedAt), style = MaterialTheme.typography.titleMedium)
+                Text(dream.details.title.ifBlank { "Dream" }, style = MaterialTheme.typography.titleMedium)
                 Text(
-                    dream.text.ifBlank { dream.missingText() },
+                    listOfNotNull(
+                        formatStart(dream.startedAt),
+                        "Morning".takeIf { dream.morning },
+                        "Lucid".takeIf { dream.details.lucid == Lucid.YES },
+                    ).joinToString(" · "),
+                    color = DreamColor,
+                    style = MaterialTheme.typography.labelLarge,
+                )
+                Text(
+                    dream.details.summary.ifBlank { dream.text }.ifBlank { dream.missingText() },
                     color = if (dream.text.isBlank()) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
                     maxLines = 3,
                     overflow = TextOverflow.Ellipsis,
@@ -179,6 +191,7 @@ fun DreamScreen(
     onBack: () -> Unit,
     onTogglePlay: () -> Unit,
     onText: (String) -> Unit,
+    onDetails: (DreamDetails) -> Unit,
     onDelete: (wasDream: Boolean) -> Unit,
 ) {
     var text by rememberSaveable(dream.id, dream.transcribed) { mutableStateOf(dream.text) }
@@ -254,6 +267,7 @@ fun DreamScreen(
                 minLines = 6,
                 modifier = Modifier.fillMaxWidth(),
             )
+            DetailsCard(dream.details, onDetails)
             if (dream.heard.isNotBlank() && DreamFinder.dreamText(dream.heard) != text) {
                 Text("Original words", style = MaterialTheme.typography.titleMedium)
                 Text(dream.heard, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -269,5 +283,113 @@ fun DreamScreen(
             onConfirm = { onDelete(wasDream) },
             onDismiss = { removing = null },
         )
+    }
+}
+
+/** Everything found in the dream. Each line can be corrected. */
+@Composable
+private fun DetailsCard(details: DreamDetails, onDetails: (DreamDetails) -> Unit) {
+    var editing by remember { mutableStateOf<Field?>(null) }
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+        Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+            Field.entries.forEach { field ->
+                Column(Modifier.fillMaxWidth().clickable { editing = field }.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                    Text(field.label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(field.read(details).ifBlank { "None" })
+                }
+            }
+            Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                Text("Did you know you were dreaming?", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Lucid.entries.forEach {
+                        FilterChip(selected = details.lucid == it, onClick = { onDetails(details.copy(lucid = it)) }, label = { Text(it.label) })
+                    }
+                }
+            }
+        }
+    }
+    editing?.let { field ->
+        var value by rememberSaveable(field) { mutableStateOf(field.read(details)) }
+        AlertDialog(
+            onDismissRequest = { editing = null },
+            title = { Text(field.label) },
+            text = {
+                OutlinedTextField(
+                    value = value,
+                    onValueChange = { value = it },
+                    supportingText = if (field.isList) ({ Text("Separate with commas") }) else null,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    editing = null
+                    onDetails(field.write(details, value))
+                }) { Text("Save") }
+            },
+            dismissButton = { TextButton(onClick = { editing = null }) { Text("Cancel") } },
+        )
+    }
+}
+
+private enum class Field(
+    val label: String,
+    val isList: Boolean,
+    val read: (DreamDetails) -> String,
+    val write: (DreamDetails, String) -> DreamDetails,
+) {
+    TITLE("Title", false, { it.title }, { d, v -> d.copy(title = v.trim()) }),
+    SUMMARY("Summary", false, { it.summary }, { d, v -> d.copy(summary = v.trim()) }),
+    PEOPLE("People", true, { it.people.joinToString(", ") }, { d, v -> d.copy(people = v.toItems()) }),
+    PLACES("Places", true, { it.places.joinToString(", ") }, { d, v -> d.copy(places = v.toItems()) }),
+    THEMES("Themes", true, { it.themes.joinToString(", ") }, { d, v -> d.copy(themes = v.toItems()) }),
+}
+
+private fun String.toItems() = split(',').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+
+@Composable
+private fun RepeatsCard(dreams: List<Dream>) {
+    val groups = listOf(
+        "People" to DreamAnalysis.repeats(dreams.map { it.details.people }),
+        "Places" to DreamAnalysis.repeats(dreams.map { it.details.places }),
+        "Themes" to DreamAnalysis.repeats(dreams.map { it.details.themes }),
+    ).filter { it.second.isNotEmpty() }
+    if (groups.isEmpty()) return
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("What keeps repeating", style = MaterialTheme.typography.titleMedium)
+            groups.forEach { (label, repeats) ->
+                Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(repeats.take(MAX_REPEATS).joinToString(" · ") { "${it.what} ${it.dreams}" })
+            }
+        }
+    }
+}
+
+private const val MAX_REPEATS = 5
+
+/** A few taps in the morning. Each answer is saved at once, and can be changed later on the night's own page. */
+@Composable
+fun CheckInCard(night: Night, hasDream: Boolean, inMorning: Boolean = true, onAnswer: (CheckIn) -> Unit) {
+    val answers = night.checkIn
+    val dreamed = answers.dreamed ?: if (hasDream) true else null
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(if (inMorning) "Good morning" else "Dreams", style = MaterialTheme.typography.titleMedium)
+            Question("Did you dream?", dreamed) { onAnswer(answers.copy(dreamed = it, lucid = answers.lucid.takeIf { _ -> it }, done = !it)) }
+            if (dreamed == true) {
+                Question("Did you know you were dreaming?", answers.lucid) { onAnswer(answers.copy(dreamed = true, lucid = it, done = true)) }
+            }
+            if (inMorning) TextButton(onClick = { onAnswer(answers.copy(done = true)) }) { Text("Skip") }
+        }
+    }
+}
+
+@Composable
+private fun Question(text: String, answer: Boolean?, onAnswer: (Boolean) -> Unit) {
+    Text(text)
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FilterChip(selected = answer == true, onClick = { onAnswer(true) }, label = { Text("Yes") })
+        FilterChip(selected = answer == false, onClick = { onAnswer(false) }, label = { Text("No") })
     }
 }

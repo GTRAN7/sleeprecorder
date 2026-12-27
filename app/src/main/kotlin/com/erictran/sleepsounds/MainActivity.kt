@@ -155,6 +155,7 @@ private fun App(vm: MainViewModel = viewModel()) {
             onBack = close,
             onTogglePlay = { vm.player.toggle(openDream.asEvent()) },
             onText = { vm.setDreamText(openDream, it) },
+            onDetails = { vm.setDreamDetails(openDream, it) },
             onDelete = { wasDream ->
                 openDreamId = null
                 vm.deleteDream(openDream, wasDream)
@@ -177,6 +178,7 @@ private fun App(vm: MainViewModel = viewModel()) {
             onBack = close,
             actions = vm.actionsFor(openNight) { openDreamId = it },
             onNotes = { tags, note -> vm.setNotes(openNight, tags, note) },
+            onCheckIn = { vm.setCheckIn(openNight, it) },
             onDeleteNight = {
                 openNightId = null
                 vm.delete(openNight)
@@ -215,6 +217,10 @@ private fun App(vm: MainViewModel = viewModel()) {
         ) {
             when (tab) {
                 Tab.RECORD -> {
+                    // In the morning the questions come first.
+                    nights.firstOrNull()?.takeIf { !status.recording && CheckIn.isDue(it, System.currentTimeMillis()) }?.let { night ->
+                        item { CheckInCard(night, hasDream = dreams.any { it.nightId == night.id }) { vm.setCheckIn(night, it) } }
+                    }
                     item {
                         RecorderPanel(
                             status = status,
@@ -250,7 +256,7 @@ private fun App(vm: MainViewModel = viewModel()) {
                     }
                 }
                 Tab.DREAMS -> dreamList(vm, nights, dreams, playback, canPlay = !status.recording, onOpen = { openDreamId = it })
-                Tab.TRENDS -> item { TrendsScreen(nights) }
+                Tab.TRENDS -> item { TrendsScreen(nights, dreams) }
                 Tab.SETTINGS -> item { SettingsScreen(vm, nights) }
                 Tab.NIGHTS -> {
                     item { SectionTitle(if (nights.isEmpty()) "Nights" else countOf(nights.size, "night")) }

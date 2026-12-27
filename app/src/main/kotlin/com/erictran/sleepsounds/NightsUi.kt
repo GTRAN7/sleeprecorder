@@ -119,6 +119,7 @@ fun NightScreen(
     onBack: () -> Unit,
     actions: ClipActions,
     onNotes: (Set<String>, String) -> Unit,
+    onCheckIn: (CheckIn) -> Unit,
     onDeleteNight: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -188,6 +189,9 @@ fun NightScreen(
                 item { Timeline(night) }
             }
             item { NotesCard(night, onNotes) }
+            if (night.durationMs >= CheckIn.MIN_NIGHT_MS) {
+                item { CheckInCard(night, hasDream = dreamLogs.isNotEmpty(), inMorning = false, onAnswer = onCheckIn) }
+            }
             if (filters.size > 2) {
                 item {
                     Row(

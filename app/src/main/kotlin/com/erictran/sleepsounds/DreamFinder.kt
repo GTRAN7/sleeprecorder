@@ -31,6 +31,11 @@ object DreamFinder {
         else -> Match.NO
     }
 
+    private val morning = Regex("""\b(morning|mourning)[\s,.]*dreams?[\s-]*(log|logs|logged|blog|vlog)\b""", RegexOption.IGNORE_CASE)
+
+    /** Said as "morning dream log", to tell it from one in the middle of the night. */
+    fun isMorning(heard: String) = morning.containsMatchIn(heard)
+
     fun wordCount(text: String) = text.split(Regex("""\s+""")).count { word -> word.any(Char::isLetterOrDigit) }
 
     /** What was said after "dream log", or everything if that was not heard. */

@@ -2,6 +2,7 @@ package com.erictran.sleepsounds
 
 import android.content.Context
 import android.util.Log
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
@@ -23,7 +24,11 @@ data class Dream(
     val leadInMs: Long,
     val peakDb: Float,
     val floorDb: Float,
+    /** What the dream was about, with the user's corrections. */
+    val details: DreamDetails = DreamAnalysis.describe(text),
 ) {
+    val morning get() = DreamFinder.isMorning(heard)
+
     val audio get() = File(dir, DreamStore.AUDIO)
 
     /** For the clip player. */
@@ -51,19 +56,48 @@ object DreamStore {
     private fun load(dir: File): Dream {
         // Even a dream whose details are damaged still has its audio.
         val json = runCatching { JSONObject(File(dir, META).readText()) }.getOrElse { JSONObject() }
+        val text = json.optString("text")
         return Dream(
             id = dir.name,
             dir = dir,
             startedAt = json.optLong("startedAt", NightStore.startTimeFromId(dir.name) ?: dir.lastModified()),
             nightId = json.optString("nightId"),
             heard = json.optString("heard"),
-            text = json.optString("text"),
+            text = text,
             transcribed = json.optBoolean("transcribed"),
             audioMs = json.optLong("audioMs"),
             leadInMs = json.optLong("leadInMs"),
             peakDb = json.optDouble("peakDb").toFloat(),
             floorDb = json.optDouble("floorDb").toFloat(),
+            details = corrected(DreamAnalysis.describe(text), json.optJSONObject("details")),
         )
+    }
+
+    /** Only what the user changed is stored; the rest follows the text. */
+    private fun corrected(found: DreamDetails, by: JSONObject?): DreamDetails {
+        if (by == null) return found
+        fun list(name: String, otherwise: List<String>) =
+            by.optJSONArray(name)?.let { a -> List(a.length()) { a.optString(it) } } ?: otherwise
+        return DreamDetails(
+            title = by.optString("title", found.title),
+            summary = by.optString("summary", found.summary),
+            people = list("people", found.people),
+            places = list("places", found.places),
+            themes = list("themes", found.themes),
+            lucid = Lucid.entries.firstOrNull { it.name == by.optString("lucid") } ?: found.lucid,
+        )
+    }
+
+    fun setDetails(dream: Dream, details: DreamDetails) = edit(dream) { json ->
+        val by = json.optJSONObject("details") ?: JSONObject()
+        val before = dream.details
+        if (details.title != before.title) by.put("title", details.title)
+        if (details.summary != before.summary) by.put("summary", details.summary)
+        if (details.people != before.people) by.put("people", JSONArray(details.people))
+        if (details.places != before.places) by.put("places", JSONArray(details.places))
+        if (details.themes != before.themes) by.put("themes", JSONArray(details.themes))
+        if (details.lucid != before.lucid) by.put("lucid", details.lucid.name)
+        json.put("details", by)
     }
 
     /**
